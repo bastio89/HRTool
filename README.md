@@ -259,6 +259,21 @@ Für einen Neustart ohne Neubau genügt `docker compose up -d`. Zum Stoppen werd
 docker compose down
 ```
 
+### Zweite lokale Instanz
+
+`./start-zweit.sh` startet ein separates Compose-Projekt mit eigenen Containern, Images und Daten-Volumes. Beim ersten Aufruf legt es `.env.zweit` an; ersetze darin die Platzhalter und starte es erneut. PostgreSQL-Zugangsdaten und `DATABASE_URL` müssen zusammenpassen. Exportierte Shell-Variablen haben gegenüber `.env.zweit` Vorrang.
+
+```bash
+./start-zweit.sh
+```
+
+Das zweite Frontend ist standardmäßig unter `http://localhost:5174` erreichbar. Caddy wird nicht gestartet; Ollama auf dem Host und konfigurierte externe Dienste können von beiden Instanzen gemeinsam verwendet werden. Die zweite Datenbank ist zunächst leer. Zum Stoppen ohne Löschen der Daten:
+
+```bash
+docker compose -p hrtool-zweit --env-file .env.zweit \
+  -f docker-compose.yml -f docker-compose.zweit.yml down
+```
+
 ## 🚚 CI/CD
 
 Die automatisierte Pipeline besteht aus drei Teilen:

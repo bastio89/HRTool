@@ -1,0 +1,15 @@
+services:
+  postgres:
+    container_name: hrtool-zweit-postgres
+  backend:
+    container_name: hrtool-zweit-backend
+  pgadmin:
+    container_name: hrtool-zweit-pgadmin
+  frontend:
+    container_name: hrtool-zweit-frontend
+  caddy:
+    container_name: hrtool-zweit-caddy
+  neo4j:
+    container_name: hrtool-zweit-neo4j
+  graphrag:
+    container_name: hrtool-zweit-graphrag

@@ -231,4 +231,4 @@ async def test_llm_service_reports_missing_prompt_resolver() -> None:
     )
 
     with pytest.raises(RuntimeError, match="Prompt-Resolver ist nicht konfiguriert"):
-        await service._resolve_prompt("candidate_name_extraction")
+        await service._resolve_prompt("candidate_profile_extraction")

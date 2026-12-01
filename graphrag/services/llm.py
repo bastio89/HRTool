@@ -749,23 +749,6 @@ class LLMService:
                 return " ".join(parts)
         return None
 
-    async def _extract_candidate_name(self, raw_text: str) -> str | None:
-        parsed = await self._generate_json(
-            system_prompt=await self._resolve_prompt(
-                "candidate_name_extraction",
-            ),
-            user_content=raw_text,
-            num_predict=120,
-            required_keys=("name",),
-            call_context="candidate-parser",
-            use_reasoning=False,
-        )
-        value = parsed.get("name")
-        if isinstance(value, str):
-            stripped = value.strip()
-            return stripped if stripped else None
-        return None
-
     @staticmethod
     def _normalize_candidate_skills(value: Any) -> list[dict[str, Any]]:
         if isinstance(value, str):
@@ -905,22 +888,10 @@ class LLMService:
                 f"Candidate CV parsing failed during validation ({type(exc).__name__}: {exc})"
             ) from exc
         if self._is_unreliable_candidate_name(result.name):
-            recovered_name: str | None = None
-            try:
-                recovered_name = await self._extract_candidate_name(raw_text)
-            except Exception:
-                recovered_name = None
-
-            if self._is_unreliable_candidate_name(recovered_name):
-                recovered_name = self._infer_candidate_name_from_text(raw_text)
-
+            recovered_name = self._infer_candidate_name_from_text(raw_text)
             if not self._is_unreliable_candidate_name(recovered_name):
-                logger.warning(
-                    "parse_candidate_cv: replaced unreliable name %r with recovered name %r",
-                    result.name,
-                    recovered_name,
-                )
-                result.name = recovered_name or result.name
+                logger.info("parse_candidate_cv: recovered candidate name from CV text")
+                result.name = recovered_name
 
         if not result.work_history:
             recovered_work_history = recover_work_history_from_text(raw_text)

@@ -16,7 +16,6 @@ def make_llm_service() -> LLMService:
     prompt_service = AsyncMock()
     prompt_service.get_prompt.side_effect = lambda key, variables=None: {
         "candidate_profile_extraction": "Prompt candidate_profile_extraction",
-        "candidate_name_extraction": "Prompt candidate_name_extraction",
         "job_profile_extraction": "Prompt job_profile_extraction",
         "job_profile_extraction_lightweight": "Prompt job_profile_extraction_lightweight",
         "json_only_response_instruction": "Antworte ausschließlich mit gültigem JSON und ohne Markdown oder zusätzlichen Text. Wandle die Eingabe in eine strukturierte JSON-Antwort um.",

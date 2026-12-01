@@ -13,3 +13,5 @@ services:
     container_name: hrtool-zweit-neo4j
   graphrag:
     container_name: hrtool-zweit-graphrag
+    environment:
+      GRAPHRAG_CHAT_TIMEOUT_SECONDS: ${GRAPHRAG_CHAT_TIMEOUT_SECONDS:-300}

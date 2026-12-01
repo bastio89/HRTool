@@ -262,6 +262,7 @@ docker compose down
 ### Zweite lokale Instanz
 
 `./start-zweit.sh` startet ein separates Compose-Projekt mit eigenen Containern, Images und Daten-Volumes. Beim ersten Aufruf legt es `.env.zweit` an; ersetze darin die Platzhalter und starte es erneut. PostgreSQL-Zugangsdaten und `DATABASE_URL` müssen zusammenpassen. Exportierte Shell-Variablen haben gegenüber `.env.zweit` Vorrang.
+Der Chat-LLM-Timeout der zweiten Instanz beträgt standardmäßig 300 Sekunden und kann über `GRAPHRAG_CHAT_TIMEOUT_SECONDS` in `.env.zweit angepasst werden.
 
 ```bash
 ./start-zweit.sh

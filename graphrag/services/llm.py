@@ -184,6 +184,13 @@ class LLMService:
             lambda: deque(maxlen=self.parse_latency_window_size)
         )
         self._latency_counts: dict[str, int] = defaultdict(int)
+        timeout_value = os.environ.get("GRAPHRAG_CHAT_TIMEOUT_SECONDS", "120")
+        try:
+            self.chat_timeout_seconds = int(timeout_value)
+        except ValueError as error:
+            raise ValueError("GRAPHRAG_CHAT_TIMEOUT_SECONDS muss eine positive ganze Zahl sein.") from error
+        if self.chat_timeout_seconds <= 0:
+            raise ValueError("GRAPHRAG_CHAT_TIMEOUT_SECONDS muss eine positive ganze Zahl sein.")
         self.client = httpx.AsyncClient(timeout=120.0)
 
     async def freeze_matching(
@@ -482,7 +489,12 @@ class LLMService:
         try:
             if self.before_model_call is not None:
                 await self.before_model_call()
-            response = await self.client.post(request_url, headers=headers, json=request_body)
+            response = await self.client.post(
+                request_url,
+                headers=headers,
+                json=request_body,
+                timeout=self.chat_timeout_seconds,
+            )
             if getattr(response, "status_code", None) == 401 and not _auth_retry and self.model_config_service is not None:
                 self.model_config_service.invalidate("chat")
                 refreshed_config = await self._resolve_chat_config()

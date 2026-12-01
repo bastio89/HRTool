@@ -25,6 +25,48 @@ class FakeResponse:
 
 
 @pytest.mark.anyio
+async def test_chat_request_uses_configured_timeout(monkeypatch) -> None:
+    monkeypatch.setenv("GRAPHRAG_CHAT_TIMEOUT_SECONDS", "300")
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "Return valid JSON only."
+    service = LLMService(
+        base_url="http://local",
+        chat_model="chat-model",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        prompt_service=prompt_service,
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured["timeout"] = timeout
+        return FakeResponse({"message": {"content": '{"name":"Ada"}'}})
+
+    service.client.post = fake_post
+
+    try:
+        result = await service._generate_json("System prompt", "Input", required_keys=("name",))
+    finally:
+        await service.close()
+
+    assert result == {"name": "Ada"}
+    assert captured["timeout"] == 300
+
+
+@pytest.mark.parametrize("timeout_value", ["0", "-1", "invalid"])
+def test_chat_timeout_rejects_invalid_values(monkeypatch, timeout_value: str) -> None:
+    monkeypatch.setenv("GRAPHRAG_CHAT_TIMEOUT_SECONDS", timeout_value)
+
+    with pytest.raises(ValueError, match="GRAPHRAG_CHAT_TIMEOUT_SECONDS"):
+        LLMService(
+            base_url="http://local",
+            chat_model="chat-model",
+            embedding_model="embedding-model",
+            embedding_dimensions=3,
+        )
+
+
+@pytest.mark.anyio
 async def test_create_embedding_uses_dynamic_model_config(monkeypatch) -> None:
     config_service = AsyncMock()
     config_service.get_embedding_model.return_value = ModelRuntimeConfig(
@@ -142,7 +184,7 @@ async def test_parse_job_description_uses_dynamic_chat_config(monkeypatch) -> No
     )
     captured: dict[str, object] = {}
 
-    async def fake_post(url, headers=None, json=None):
+    async def fake_post(url, headers=None, json=None, timeout=None):
         captured["url"] = url
         captured["headers"] = headers
         captured["json"] = json
@@ -201,7 +243,7 @@ async def test_chat_request_refreshes_stale_config_after_unauthorized() -> None:
         request=request,
     )
 
-    async def fake_post(url, headers=None, json=None):
+    async def fake_post(url, headers=None, json=None, timeout=None):
         captured_headers.append(headers or {})
         if len(captured_headers) == 1:
             return unauthorized

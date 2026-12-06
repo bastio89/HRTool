@@ -53,6 +53,93 @@ async def test_chat_request_uses_configured_timeout(monkeypatch) -> None:
     assert captured["timeout"] == 300
 
 
+@pytest.mark.anyio
+async def test_extract_job_skills_requests_compact_structured_output() -> None:
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "Antworte ausschließlich mit gültigem JSON."
+    service = LLMService(
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        chat_model="Qwen/Qwen3.8-27B-FP8",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        provider="openrouter",
+        api_key="test-key",
+        prompt_service=prompt_service,
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+        return FakeResponse({
+            "choices": [{
+                "message": {
+                    "content": (
+                        '{"required_skills":[{"name":"Stahlbetonbau","category":"HardSkill",'
+                        '"priority":"Mandatory"},{"name":"Teamarbeit","category":"SoftSkill",'
+                        '"priority":"NiceToHave"}]}'
+                    )
+                }
+            }]
+        })
+
+    service.client.post = fake_post
+    try:
+        skills = await service.extract_job_skills(
+            "Gesucht wird ein Eisenleger mit Kenntnissen im Stahlbetonbau und Teamarbeit."
+        )
+    finally:
+        await service.close()
+
+    assert [(skill.name, skill.category, skill.priority) for skill in skills] == [
+        ("Stahlbetonbau", "HardSkill", "Mandatory"),
+        ("Teamarbeit", "SoftSkill", "NiceToHave"),
+    ]
+    assert captured["json"]["max_tokens"] == 2048
+    assert "required_skills" in captured["json"]["messages"][0]["content"]
+    assert captured["json"]["reasoning"] == {"enabled": False}
+    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured["json"]["messages"][1]["content"].endswith("/no_think")
+
+
+@pytest.mark.anyio
+async def test_saved_no_reasoning_level_disables_qwen_thinking() -> None:
+    config_service = AsyncMock()
+    config_service.get_chat_model.return_value = ModelRuntimeConfig(
+        task="chat",
+        provider="openrouter",
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        model="Qwen/Qwen3.8-27B-FP8",
+        api_key="test-key",
+        reasoning_level="none",
+    )
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "Return valid JSON only."
+    service = LLMService(
+        base_url="http://ignored",
+        chat_model="fallback-chat",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        model_config_service=config_service,
+        prompt_service=prompt_service,
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+        return FakeResponse({"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    service.client.post = fake_post
+    try:
+        result = await service._generate_json("Return one field", "Test")
+    finally:
+        await service.close()
+
+    assert result == {"ok": True}
+    assert captured["json"]["reasoning"] == {"enabled": False}
+    assert captured["json"]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured["json"]["messages"][1]["content"].endswith("/no_think")
+
+
 @pytest.mark.parametrize("timeout_value", ["0", "-1", "invalid"])
 def test_chat_timeout_rejects_invalid_values(monkeypatch, timeout_value: str) -> None:
     monkeypatch.setenv("GRAPHRAG_CHAT_TIMEOUT_SECONDS", timeout_value)
@@ -113,6 +200,70 @@ async def test_create_embedding_uses_dynamic_model_config(base_url: str, expecte
 
     assert vector == [0.1, 0.2, 0.3]
     assert captured["url"] == expected_url
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_text"),
+    [
+        (
+            {
+                "title": "Eisenleger / Armierer",
+                "location": "Murten",
+                "employment_type": "Temporär",
+                "description": "Werbetext " * 1000,
+                "required_skills": [{"name": "Baupläne lesen"}],
+            },
+            "Baupläne lesen",
+        ),
+        (
+            {
+                "current_position": "Elektromonteur",
+                "location": "Bern",
+                "experience": "Berufserfahrung " * 1000,
+                "skills": [{"name": "Elektroinstallation"}],
+            },
+            "Elektroinstallation",
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_create_embedding_compacts_profiles_for_minilm(
+    payload: dict[str, object],
+    expected_text: str,
+) -> None:
+    config_service = AsyncMock()
+    config_service.get_embedding_model.return_value = ModelRuntimeConfig(
+        task="embedding",
+        provider="openrouter",
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        model="mini_lm_l12_v2",
+        api_key="test-key",
+        reasoning_level="none",
+    )
+    service = LLMService(
+        base_url="http://ignored",
+        chat_model="chat-model",
+        embedding_model="fallback-embedding",
+        embedding_dimensions=3,
+        model_config_service=config_service,
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+        return FakeResponse({"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+
+    service.client.post = fake_post
+    try:
+        await service.create_embedding(payload, allow_fallback=False)
+    finally:
+        await service.close()
+
+    embedding_text = captured["json"]["input"]
+    assert expected_text in embedding_text
+    assert "Werbetext" not in embedding_text
+    assert "Berufserfahrung" not in embedding_text
+    assert len(embedding_text) <= 255
     assert captured["headers"] == {"Authorization": "Bearer secret-key"}
     assert captured["json"]["model"] == "openrouter/embedding-model"
     assert config_service.get_embedding_model.await_count == 1

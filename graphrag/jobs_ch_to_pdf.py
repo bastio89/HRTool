@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from reportlab.lib.enums import TA_LEFT
@@ -88,6 +88,34 @@ class JsonLdParser(HTMLParser):
 			self.documents.append(json.loads(raw))
 		except json.JSONDecodeError:
 			return
+
+
+class JobsSearchLinkParser(HTMLParser):
+	def __init__(self) -> None:
+		super().__init__()
+		self.links: list[tuple[str, str | None]] = []
+		self._anchor: tuple[str, str, list[str]] | None = None
+
+	def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+		if tag.lower() != "a":
+			return
+		attributes = {key.lower(): value or "" for key, value in attrs}
+		self._anchor = (attributes.get("href", ""), attributes.get("title", ""), [])
+
+	def handle_data(self, data: str) -> None:
+		if self._anchor is not None:
+			self._anchor[2].append(data)
+
+	def handle_endtag(self, tag: str) -> None:
+		if tag.lower() != "a" or self._anchor is None:
+			return
+		href, title, parts = self._anchor
+		href = href.strip()
+		title = title.strip()
+		text = re.sub(r"\s+", " ", "".join(parts)).strip()
+		if href:
+			self.links.append((href, title or text or None))
+		self._anchor = None
 
 
 class DescriptionParser(HTMLParser):
@@ -318,6 +346,23 @@ def search_jobs(query: str, timeout: int = 30, limit: int = 20) -> list[JobSearc
 		)
 		if len(results) >= max(1, limit):
 			break
+	if len(results) < max(1, limit):
+		link_parser = JobsSearchLinkParser()
+		link_parser.feed(page)
+		for href, title in link_parser.links:
+			if not title:
+				continue
+			try:
+				detail_link = normalize_jobs_ch_url(urljoin(search_url, href))
+			except ValueError:
+				continue
+			if detail_link in seen_links:
+				continue
+			seen_links.add(detail_link)
+			job_id = urlparse(detail_link).path.rstrip("/").rsplit("/", 1)[-1]
+			results.append(JobSearchResult(title=title, link=detail_link, job_id=job_id or None))
+			if len(results) >= max(1, limit):
+				break
 	return results
 
 

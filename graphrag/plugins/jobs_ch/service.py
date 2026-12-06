@@ -256,16 +256,20 @@ class JobsChImportService:
                         parsed_profile, _ = await asyncio.to_thread(fast_parser.parse_job_with_text, pdf_path.read_bytes())
                     profile = self._profile_from_fast_parser(job, parsed_profile, raw_text)
                 else:
-                    parsed_profile = await self.llm_service.parse_job_description(raw_text)
-                    profile_data = parsed_profile.model_dump()
-                    profile_data["title"] = job.title or profile_data.get("title") or "Unknown Job"
-                    if job.company:
-                        profile_data["company"] = job.company
-                    if job.location:
-                        profile_data["location"] = job.location
-                    if job.employment_type:
-                        profile_data["employment_type"] = job.employment_type
-                    profile = JobProfileExtraction.model_validate(profile_data)
+                    required_skills = await self.llm_service.extract_job_skills(raw_text)
+                    if not required_skills:
+                        raise RuntimeError(
+                            "Die KI hat keine verwertbaren Skills aus der Stellenbeschreibung erkannt. "
+                            "Der Job wurde deshalb nicht gespeichert."
+                        )
+                    profile = JobProfileExtraction(
+                        title=job.title or "Unknown Job",
+                        company=job.company,
+                        location=job.location,
+                        employment_type=job.employment_type,
+                        description=raw_text,
+                        required_skills=required_skills,
+                    )
 
                 source_hash = self._normalized_text_hash(raw_text)
                 profile_hash = self._normalized_profile_hash(profile)

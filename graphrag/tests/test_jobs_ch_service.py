@@ -3,7 +3,7 @@ from __future__ import annotations
 from uuid import uuid4
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import psycopg
@@ -59,6 +59,97 @@ def test_jobs_ch_llm_input_matches_exported_pdf_text_structure() -> None:
     )
 
 
+def test_jobs_ch_search_falls_back_to_html_detail_links_and_deduplicates(monkeypatch) -> None:
+    page = """
+    <script type="application/ld+json">
+      {"@type":"WebSite","name":"jobs.ch"}
+    </script>
+    <a href="/de/stellenangebote/detail/db821dd6-b03e-4068-aa43-7e88cd215c38/"
+       title="Eisenleger / Armierer Murten (m/w/d) – Temporär">
+      Vor 4 Wochen Eisenleger / Armierer Murten (m/w/d) – Temporär
+    </a>
+    <a href="/de/stellenangebote/detail/db821dd6-b03e-4068-aa43-7e88cd215c38/"
+       title="Eisenleger / Armierer Murten (m/w/d) – Temporär">Duplicate</a>
+    """
+    response = MagicMock()
+    response.read.return_value = page.encode()
+    response.headers.get_content_charset.return_value = "utf-8"
+    response.__enter__.return_value = response
+    monkeypatch.setattr(jobs_ch_to_pdf, "urlopen", Mock(return_value=response))
+
+    results = jobs_ch_to_pdf.search_jobs("eisenleger")
+
+    assert len(results) == 1
+    assert results[0].title == "Eisenleger / Armierer Murten (m/w/d) – Temporär"
+    assert results[0].job_id == "db821dd6-b03e-4068-aa43-7e88cd215c38"
+    assert results[0].link == "https://www.jobs.ch/de/stellenangebote/detail/db821dd6-b03e-4068-aa43-7e88cd215c38/"
+
+
+def test_jobs_ch_search_ignores_non_jobs_ch_and_non_detail_links(monkeypatch) -> None:
+    page = """
+    <a href="https://example.com/de/stellenangebote/detail/evil/"
+       title="External job">External job</a>
+    <a href="/de/stellenangebote/" title="Search">Search</a>
+    """
+    response = MagicMock()
+    response.read.return_value = page.encode()
+    response.headers.get_content_charset.return_value = "utf-8"
+    response.__enter__.return_value = response
+    monkeypatch.setattr(jobs_ch_to_pdf, "urlopen", Mock(return_value=response))
+
+    assert jobs_ch_to_pdf.search_jobs("eisenleger") == []
+
+
+@pytest.mark.anyio
+async def test_jobs_ch_import_does_not_persist_when_ai_profile_extraction_fails(monkeypatch) -> None:
+    posting = JobPosting(
+        title="Eisenleger / Armierer Murten",
+        description="<p>Arbeiten im Stahlbetonbau und Eisenlegen.</p>",
+        source_url="https://www.jobs.ch/de/stellenangebote/detail/example/",
+    )
+    monkeypatch.setattr(jobs_ch_to_pdf, "fetch_job", Mock(return_value=posting))
+    persist = AsyncMock()
+    monkeypatch.setattr("plugins.jobs_ch.service.persist_job_profile", persist)
+    llm_service = SimpleNamespace(
+        extract_job_skills=AsyncMock(side_effect=RuntimeError("Die KI lieferte keine verwertbaren Skills.")),
+    )
+    service = JobsChImportService(
+        llm_service=llm_service,
+        postgres_store=SimpleNamespace(),
+        db_service=SimpleNamespace(),
+        prepare_job=AsyncMock(),
+    )
+
+    with pytest.raises(RuntimeError, match="Die KI lieferte keine verwertbaren Skills"):
+        await service.import_links(JobsChImportRequest(links=[posting.source_url]))
+
+    persist.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_jobs_ch_import_does_not_persist_when_skill_extraction_is_empty(monkeypatch) -> None:
+    posting = JobPosting(
+        title="Eisenleger / Armierer Murten",
+        description="<p>Arbeiten im Stahlbetonbau und Eisenlegen.</p>",
+        source_url="https://www.jobs.ch/de/stellenangebote/detail/example/",
+    )
+    monkeypatch.setattr(jobs_ch_to_pdf, "fetch_job", Mock(return_value=posting))
+    persist = AsyncMock()
+    monkeypatch.setattr("plugins.jobs_ch.service.persist_job_profile", persist)
+    llm_service = SimpleNamespace(extract_job_skills=AsyncMock(return_value=[]))
+    service = JobsChImportService(
+        llm_service=llm_service,
+        postgres_store=SimpleNamespace(),
+        db_service=SimpleNamespace(),
+        prepare_job=AsyncMock(),
+    )
+
+    with pytest.raises(RuntimeError, match="keine verwertbaren Skills"):
+        await service.import_links(JobsChImportRequest(links=[posting.source_url]))
+
+    persist.assert_not_awaited()
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("existing", [True, False])
 async def test_import_keeps_complete_skills_for_new_and_existing_jobs(stored_matching_pair, existing) -> None:
@@ -106,7 +197,7 @@ async def jobs_import(app_module, stored_matching_pair, matching_actor, monkeypa
                          JobSkillExtraction(name="Teamwork", category="SoftSkill", priority="Mandatory")],
     )
     monkeypatch.setattr(app_module, "postgres_store", store)
-    monkeypatch.setattr(app_module.llm_service, "parse_job_description", AsyncMock(return_value=profile))
+    monkeypatch.setattr(app_module.llm_service, "extract_job_skills", AsyncMock(return_value=profile.required_skills))
     monkeypatch.setattr(app_module.llm_service, "create_embedding", AsyncMock(return_value=[1.0, 0.0]))
     monkeypatch.setattr(app_module, "_build_skill_embeddings", AsyncMock(return_value={}))
     monkeypatch.setattr(app_module.db_service, "upsert_job", AsyncMock())
@@ -176,9 +267,7 @@ async def test_jobs_ch_changed_reimport_refreshes_one_version_and_unchanged_dupl
     async with await psycopg.AsyncConnection.connect(env.store.database_url) as connection:
         await connection.execute("UPDATE jobs SET status = 'Archiviert' WHERE id = %s", (run["entity_id"],))
     env.fetch.return_value = replace(env.posting, description="<p>Changed SQL requirements</p>")
-    env.main.llm_service.parse_job_description.return_value = env.profile.model_copy(update={
-        "description": "Changed SQL requirements", "required_skills": [JobSkillExtraction(name="SQL", priority="Mandatory")],
-    })
+    env.main.llm_service.extract_job_skills.return_value = [JobSkillExtraction(name="SQL", priority="Mandatory")]
     changed = (await env.service.import_links(env.payload, actor_user_id=env.actor)).items[0]
     assert changed.imported and changed.duplicate
     assert changed.job_id == first.job_id and changed.matchingRunId != first.matchingRunId

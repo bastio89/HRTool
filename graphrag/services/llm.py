@@ -25,6 +25,7 @@ from services.work_history_recovery import recover_work_history_from_text
 from models import (
     CandidateProfileExtraction,
     EducationHistoryExtraction,
+    JobSkillExtraction,
     JobProfileExtraction,
     LLMRerankResponse,
     WorkHistoryExtraction,
@@ -123,6 +124,8 @@ _ROLE_TITLE_PATTERN = re.compile(
 
 class LLMService:
     RERANK_OUTPUT_TOKEN_LIMIT = 4096
+    JOB_PROFILE_OUTPUT_TOKEN_LIMIT = 8192
+    JOB_PROFILE_LIGHTWEIGHT_OUTPUT_TOKEN_LIMIT = 4096
 
     RERANK_INSTRUCTION = (
         "Bewerte die Kandidatinnen und Kandidaten relativ zueinander und erkläre die Rangfolge nachvollziehbar. "
@@ -448,22 +451,34 @@ class LLMService:
         if provider == "openrouter":
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
             request_url = f"{_openai_api_base_url(base_url)}/chat/completions"
+            effective_reasoning_level = "none" if use_reasoning is False else reasoning_level
+            user_message = (
+                f"{await self._resolve_json_response_instruction()}\n\nEingabe:\n{user_content}"
+            )
+            qwen_non_thinking = (
+                effective_reasoning_level == "none"
+                and "qwen" in chat_model.casefold()
+            )
+            if qwen_non_thinking:
+                user_message += "\n/no_think"
             request_body = {
                 "model": chat_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": f"{await self._resolve_json_response_instruction()}\n\nEingabe:\n{user_content}",
-                    },
+                    {"role": "user", "content": user_message},
                 ],
                 "temperature": 0,
                 "max_tokens": num_predict,
                 # "exclude" only hides reasoning from the response but still burns completion
-                # tokens on hidden thinking, which truncated JSON output for longer CVs.
-                # "enabled": False actually turns reasoning generation off.
-                "reasoning": {"enabled": False} if reasoning_level == "none" else {"effort": reasoning_level},
+                # tokens on hidden thinking, which can truncate the requested JSON.
+                "reasoning": (
+                    {"enabled": False}
+                    if effective_reasoning_level == "none"
+                    else {"effort": effective_reasoning_level}
+                ),
             }
+            if qwen_non_thinking:
+                request_body["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             headers = {}
             request_url = f"{base_url}/api/chat"
@@ -976,6 +991,29 @@ class LLMService:
         self._record_parse_latency("candidate", elapsed_ms)
         return result
 
+    async def extract_job_skills(self, raw_text: str) -> list[JobSkillExtraction]:
+        parsed = await self._generate_json(
+            system_prompt=(
+                "Extrahiere aus dem Text ausschließlich konkrete, ausdrücklich belegte berufliche Skills. "
+                "Gib nur ein gültiges JSON-Objekt mit dem Schlüssel required_skills zurück. "
+                "Jeder Eintrag ist ein kurzes Skill-Label mit name, category (HardSkill, SoftSkill oder null) "
+                "und priority (Mandatory oder NiceToHave). Keine ganzen Sätze, Werbetexte, Aufgabenbeschreibungen, "
+                "Kontaktangaben oder allgemeinen Arbeitsbedingungen als Skills ausgeben. "
+                "Nenne einzelne relevante Fachkenntnisse, Werkzeuge, Methoden und klar benannte Kompetenzen. "
+                "Wenn der Text keine Skills nennt, gib required_skills als leeres Array zurück."
+            ),
+            user_content=raw_text,
+            num_predict=2048,
+            required_keys=("required_skills",),
+            preferred_keys=("required_skills",),
+            call_context="job-skill-extraction",
+            use_reasoning=False,
+        )
+        return [
+            JobSkillExtraction.model_validate(skill)
+            for skill in _normalize_job_skill_items(parsed.get("required_skills"))
+        ]
+
     async def parse_job_description(self, raw_text: str) -> JobProfileExtraction:
         start = perf_counter()
         def _fallback_job_title(text: str) -> str:
@@ -1022,7 +1060,7 @@ class LLMService:
                     "job_profile_extraction",
                 ),
                 user_content=raw_text,
-                num_predict=3200,
+                num_predict=self.JOB_PROFILE_OUTPUT_TOKEN_LIMIT,
                 required_keys=(
                     "title",
                     "required_skills",
@@ -1050,7 +1088,7 @@ class LLMService:
                         "job_profile_extraction_lightweight",
                     ),
                     user_content=raw_text,
-                    num_predict=1500,
+                    num_predict=self.JOB_PROFILE_LIGHTWEIGHT_OUTPUT_TOKEN_LIMIT,
                     required_keys=("title", "required_skills"),
                     call_context="job-parser",
                     preferred_keys=("title", "company", "location", "required_skills", "required_languages"),
@@ -1083,10 +1121,13 @@ class LLMService:
                 }
             except Exception as fallback_exc:
                 logger.warning(
-                    "parse_job_description: lightweight fallback also failed, using text-derived minimal profile: %s",
+                    "parse_job_description: lightweight fallback also failed: %s",
                     fallback_exc,
                 )
-                parsed = minimal_profile
+                raise RuntimeError(
+                    "Die KI lieferte auch nach einem vereinfachten zweiten Versuch kein gültiges Stellenprofil. "
+                    "Es wurde kein leeres Stellenprofil gespeichert."
+                ) from fallback_exc
 
         if not isinstance(parsed, dict):
             logger.warning(
@@ -1118,13 +1159,76 @@ class LLMService:
         self._record_parse_latency("job", elapsed_ms)
         return result
 
+    @staticmethod
+    def _embedding_payload_text(payload: dict[str, Any], *, compact_profile: bool) -> str:
+        if not compact_profile:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+
+        def item_names(field: str) -> list[str]:
+            items = payload.get(field)
+            if isinstance(items, str):
+                items = re.split(r"[,;\n]", items)
+            if not isinstance(items, list):
+                return []
+
+            names: list[str] = []
+            for item in items[:12]:
+                if isinstance(item, str):
+                    name = item
+                elif isinstance(item, dict):
+                    name = item.get("name") or item.get("skill") or item.get("text")
+                    if not name:
+                        name = " ".join(
+                            str(item.get(key) or "")
+                            for key in ("level", "field_of_study")
+                        )
+                else:
+                    continue
+                normalized = " ".join(str(name).split()).strip()
+                if normalized:
+                    names.append(normalized[:40])
+            return names
+
+        if "required_skills" in payload:
+            fields = (
+                ("Role", payload.get("title")),
+                ("Location", payload.get("location")),
+                ("Type", payload.get("employment_type")),
+                ("Skills", ", ".join(item_names("required_skills"))),
+                ("Languages", ", ".join(item_names("required_languages"))),
+                ("Education", ", ".join(item_names("required_degrees"))),
+                ("Industries", ", ".join(item_names("industries"))),
+            )
+        elif "skills" in payload:
+            fields = (
+                ("Role", payload.get("current_position")),
+                ("Preferred roles", ", ".join(item_names("preferred_roles"))),
+                ("Location", payload.get("location")),
+                ("Experience years", payload.get("experience_years")),
+                ("Skills", ", ".join(item_names("skills"))),
+                ("Languages", ", ".join(item_names("languages"))),
+                ("Education", ", ".join(item_names("educations"))),
+                ("Industries", ", ".join(item_names("industries"))),
+            )
+        else:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+
+        parts = [
+            f"{label}: {' '.join(str(value).split()).strip()}"
+            for label, value in fields
+            if value is not None and str(value).strip()
+        ]
+        return " | ".join(parts)[:255]
+
     async def create_embedding(self, payload: dict[str, Any], *, allow_fallback: bool = True) -> list[float]:
-        payload_text = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         embedding_config = await self._resolve_embedding_config()
         provider = embedding_config.provider
         base_url = embedding_config.base_url or self.base_url
         embedding_model = embedding_config.model or self.embedding_model
         api_key = embedding_config.api_key if embedding_config.api_key is not None else self.api_key
+        normalized_embedding_model = re.sub(r"[^a-z0-9]", "", embedding_model.casefold())
+        compact_profile = "minilm" in normalized_embedding_model and "l12" in normalized_embedding_model
+        payload_text = self._embedding_payload_text(payload, compact_profile=compact_profile)
         logger.info(
             "embedding_call provider=%s model=%s allow_fallback=%s api_key_configured=%s payload_keys=%s entity=%s name=%s",
             provider,

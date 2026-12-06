@@ -10,6 +10,15 @@ const router = express.Router();
 const isAdmin = (req) => req.user?.role === 'admin';
 const APIFY_TOKEN_SETTING_KEY = 'apify_token';
 
+function isInfomaniakAiBaseUrl(baseUrl) {
+  try {
+    const url = new URL(baseUrl);
+    return url.hostname === 'api.infomaniak.com' && /^\/2\/ai\/\d+\/openai$/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function forceOllamaForKnownLocalHost(baseUrl, provider) {
   try {
     const url = new URL(baseUrl);
@@ -21,8 +30,15 @@ function forceOllamaForKnownLocalHost(baseUrl, provider) {
   }
 }
 
-function embeddingModelSuggestions(provider) {
+function embeddingModelSuggestions(provider, baseUrl) {
   const normalized = String(provider || '').trim().toLowerCase();
+  if (normalized === 'openai' && isInfomaniakAiBaseUrl(baseUrl)) {
+    return [
+      { name: 'bge_multilingual_gemma2' },
+      { name: 'mini_lm_l12_v2' },
+    ];
+  }
+
   if (normalized === 'ollama') {
     return [
       { name: 'nomic-embed-text' },
@@ -447,7 +463,7 @@ router.post('/ai/llm-test', async (req, res) => {
         provider,
         prompt,
         apiKey: requestApiKey,
-        options: { think: false, num_predict: 16 },
+        options: { think: false, num_predict: 128 },
       });
 
       const response = await fetch(url, { method: 'POST', headers, signal: ctrl.signal, body: JSON.stringify(body) });
@@ -624,10 +640,16 @@ router.get('/ai/embedding-models', async (req, res) => {
     }
 
     let models = [];
+    const isInfomaniak = provider === 'openai' && isInfomaniakAiBaseUrl(baseUrl);
+    const infomaniakModels = isInfomaniak ? embeddingModelSuggestions(provider, baseUrl) : [];
     try {
-      models = filterModelsByKind(await fetchAiModels(baseUrl, provider, 5000, requestApiKey), 'embedding');
-      if (models.length === 0) {
-        models = embeddingModelSuggestions(provider);
+      if (isInfomaniak) {
+        models = infomaniakModels;
+      } else {
+        models = filterModelsByKind(await fetchAiModels(baseUrl, provider, 5000, requestApiKey), 'embedding');
+        if (models.length === 0) {
+          models = embeddingModelSuggestions(provider);
+        }
       }
     } catch (err) {
       return res.status(502).json({
@@ -640,7 +662,13 @@ router.get('/ai/embedding-models', async (req, res) => {
       });
     }
 
-    res.json({ reachable: true, baseUrl, provider, models });
+    res.json({
+      reachable: true,
+      baseUrl,
+      provider,
+      models,
+      ...(isInfomaniak ? { recommendedModel: models[0]?.name } : {}),
+    });
   } catch (error) {
     console.error('Error listing embedding models:', error);
     res.status(500).json({ error: 'Fehler beim Laden der Embedding-Modelle', models: [] });

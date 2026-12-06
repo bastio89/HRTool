@@ -9,6 +9,7 @@ const HOST_PRESETS = [
   { label: 'Ollama', url: 'http://localhost:11434', provider: 'ollama' },
   { label: 'Ollama (Docker)', url: 'http://host.docker.internal:11434', provider: 'ollama' },
   { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', provider: 'openai' },
+  { label: 'Infomaniak', url: 'https://api.infomaniak.com/2/ai/114669/openai', provider: 'openai' },
   { label: 'LM Studio', url: 'http://localhost:1234' },
   { label: 'Jan / llama.cpp', url: 'http://localhost:1337' },
   { label: 'Text Generation WebUI', url: 'http://localhost:5000' },
@@ -142,7 +143,10 @@ export default function AISettings() {
       setEmbeddingModels(names)
       const activeEmbedding = currentEmbeddingModel ?? embeddingModel
       if (names.length > 0) {
-        if (activeEmbedding && names.includes(activeEmbedding)) {
+        if (res.recommendedModel && names.includes(res.recommendedModel) && !names.includes(activeEmbedding)) {
+          setEmbeddingModel(res.recommendedModel)
+          setManualEmbeddingModel(false)
+        } else if (activeEmbedding && names.includes(activeEmbedding)) {
           setManualEmbeddingModel(false)
         } else {
           // Keep a custom embedding model value even if the host does not advertise it.

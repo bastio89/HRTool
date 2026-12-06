@@ -42,11 +42,23 @@ from models import (
 )
 from services.skill_matching import RequiredSkill, SkillMatchingService
 from services.matching_orchestrator import MatchingOrchestrator
-from services.matching_cache import MatchingLeaseLostError, MatchingPendingError
+from services.matching_cache import MatchingEvaluationError, MatchingLeaseLostError, MatchingPendingError
 from services.matching_pipeline import MatchingRequestCoordinator
 
 SKILL_MATCHING_API_METHOD = "POST"
 SKILL_MATCHING_API_PATH = "/match/skills"
+UNCERTAIN_PROVIDER_RESULT_MESSAGE = (
+	"Der KI-Anbieteraufruf wurde gestartet, aber es wurde kein Ergebnis gespeichert. "
+	"Die Paarung wurde deshalb nicht automatisch wiederholt. Öffne Admin > Batchverarbeitung, "
+	"wähle den Lauf und die Paarung aus und bestätige den erneuten Versuch. Dabei kann ein weiterer "
+	"Anbieteraufruf Kosten verursachen."
+)
+
+
+def public_ai_matching_error(error: Exception) -> str:
+	if isinstance(error, MatchingEvaluationError) and error.status == 'needs_review':
+		return UNCERTAIN_PROVIDER_RESULT_MESSAGE
+	return str(error)
 
 
 def create_matching_router(llm_service=None, db_service=None, *, matching_requests=None) -> APIRouter:
@@ -793,7 +805,7 @@ def create_matching_router(llm_service=None, db_service=None, *, matching_reques
 					for candidate_id in child['needs_review_candidate_ids']:
 						failures.append(KiMatchPairFailure(
 							jobId=str(job_id), candidateId=candidate_id,
-							error='Paarung benötigt manuelle Prüfung',
+							error=UNCERTAIN_PROVIDER_RESULT_MESSAGE,
 						))
 			else:
 				for candidate_id in sorted(groups[job_id]):
@@ -1180,7 +1192,8 @@ def create_matching_router(llm_service=None, db_service=None, *, matching_reques
 				logging.getLogger(__name__).exception('AI-Paarmatching fehlgeschlagen')
 				failures.append(KiMatchPairFailure(
 					jobId=str(pair.job_id), jobTitle=pair.job_title,
-					candidateId=str(pair.candidate_id), candidateName=pair.candidate_name, error=str(error),
+					candidateId=str(pair.candidate_id), candidateName=pair.candidate_name,
+					error=public_ai_matching_error(error),
 				))
 		results.sort(key=lambda result: result.score, reverse=True)
 		return KiMatchPairsResponse(

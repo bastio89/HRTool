@@ -581,7 +581,12 @@ export default function SelectedMatchingResults() {
                   {failures.map((item, index) => (
                     <div key={`${item.jobId || 'job'}-${item.candidateId || 'candidate'}-${index}`} className="p-5 rounded-[18px] bg-[#ff3b30]/5 border border-[#ff3b30]/10 text-[14px] text-[#ff3b30]">
                       <p className="font-semibold">{item.candidateName} · {item.jobTitle}</p>
-                      <p className="mt-2">{item.error}</p>
+                      <p className="mt-2">
+                        {item.error === 'Paarung benötigt manuelle Prüfung'
+                          || /^Matching-Evaluation \d+: needs_review$/.test(item.error || '')
+                          ? t('selected_results.error_uncertain_provider')
+                          : item.error}
+                      </p>
                     </div>
                   ))}
                 </div>

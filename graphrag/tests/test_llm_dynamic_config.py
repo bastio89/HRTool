@@ -66,13 +66,23 @@ def test_chat_timeout_rejects_invalid_values(monkeypatch, timeout_value: str) ->
         )
 
 
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/embeddings"),
+        (
+            "https://api.infomaniak.com/2/ai/114669/openai",
+            "https://api.infomaniak.com/2/ai/114669/openai/v1/embeddings",
+        ),
+    ],
+)
 @pytest.mark.anyio
-async def test_create_embedding_uses_dynamic_model_config(monkeypatch) -> None:
+async def test_create_embedding_uses_dynamic_model_config(base_url: str, expected_url: str) -> None:
     config_service = AsyncMock()
     config_service.get_embedding_model.return_value = ModelRuntimeConfig(
         task="embedding",
         provider="openrouter",
-        base_url="https://openrouter.ai/api/v1",
+        base_url=base_url,
         model="openrouter/embedding-model",
         api_key="secret-key",
         reasoning_level="none",
@@ -102,7 +112,7 @@ async def test_create_embedding_uses_dynamic_model_config(monkeypatch) -> None:
         await service.close()
 
     assert vector == [0.1, 0.2, 0.3]
-    assert captured["url"] == "https://openrouter.ai/api/v1/embeddings"
+    assert captured["url"] == expected_url
     assert captured["headers"] == {"Authorization": "Bearer secret-key"}
     assert captured["json"]["model"] == "openrouter/embedding-model"
     assert config_service.get_embedding_model.await_count == 1
@@ -155,13 +165,23 @@ async def test_create_embedding_refreshes_stale_config_after_unauthorized() -> N
     assert config_service.get_embedding_model.await_count == 2
 
 
+@pytest.mark.parametrize(
+    ("base_url", "expected_url"),
+    [
+        ("https://openrouter.ai/api/v1", "https://openrouter.ai/api/v1/chat/completions"),
+        (
+            "https://api.infomaniak.com/2/ai/114669/openai",
+            "https://api.infomaniak.com/2/ai/114669/openai/v1/chat/completions",
+        ),
+    ],
+)
 @pytest.mark.anyio
-async def test_parse_job_description_uses_dynamic_chat_config(monkeypatch) -> None:
+async def test_parse_job_description_uses_dynamic_chat_config(base_url: str, expected_url: str) -> None:
     config_service = AsyncMock()
     config_service.get_chat_model.return_value = ModelRuntimeConfig(
         task="chat",
         provider="openrouter",
-        base_url="https://openrouter.ai/api/v1",
+        base_url=base_url,
         model="openrouter/chat-model",
         api_key="secret-key",
         reasoning_level="none",
@@ -206,7 +226,7 @@ async def test_parse_job_description_uses_dynamic_chat_config(monkeypatch) -> No
         await service.close()
 
     assert result.title == "Backend Engineer"
-    assert captured["url"] == "https://openrouter.ai/api/v1/chat/completions"
+    assert captured["url"] == expected_url
     assert captured["headers"] == {"Authorization": "Bearer secret-key"}
     assert captured["json"]["model"] == "openrouter/chat-model"
     assert config_service.get_chat_model.await_count == 1
@@ -260,6 +280,53 @@ async def test_chat_request_refreshes_stale_config_after_unauthorized() -> None:
     assert captured_headers == [{}, {"Authorization": "Bearer fresh-secret"}]
     config_service.invalidate.assert_called_once_with("chat")
     assert config_service.get_chat_model.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_rerank_candidates_uses_a_larger_output_budget_for_complete_json() -> None:
+    config_service = AsyncMock()
+    config_service.get_chat_model.return_value = ModelRuntimeConfig(
+        task="chat",
+        provider="openrouter",
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        model="Qwen/Qwen3.8-27B-FP8",
+        api_key="test-key",
+        reasoning_level="none",
+    )
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "Return valid JSON only."
+    service = LLMService(
+        base_url="http://ignored",
+        chat_model="fallback-chat",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        model_config_service=config_service,
+        prompt_service=prompt_service,
+    )
+    captured: dict[str, object] = {}
+
+    async def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+        return FakeResponse({
+            "choices": [{
+                "message": {
+                    "content": (
+                        '{"ranked_candidates":[{"candidate_id":"7","score":80,'
+                        '"explanation":"Strong evidence for the role.",'
+                        '"strengths":["Relevant experience"],"weaknesses":["Limited detail"]}]}'
+                    )
+                }
+            }]
+        })
+
+    service.client.post = fake_post
+    try:
+        result = await service.rerank_candidates({"title": "Engineer"}, [{"id": "7"}])
+    finally:
+        await service.close()
+
+    assert result.ranked_candidates[0].candidate_id == "7"
+    assert captured["json"]["max_tokens"] == 4096
 
 
 @pytest.mark.anyio

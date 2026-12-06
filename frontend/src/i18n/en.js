@@ -1942,6 +1942,7 @@ export default {
   'selected_results.result_list': 'Result list',
   'selected_results.none': 'No results available.',
   'selected_results.errors': 'Errors',
+  'selected_results.error_uncertain_provider': 'The AI provider call started, but no result was saved. To avoid duplicate charges, the pair was not retried automatically. Open Admin > Batch processing, select the pair, and confirm a retry; additional provider charges may apply.',
   'matching_progress.total_pairs': 'Total pairs',
   'matching_progress.cached_pairs': 'Cached',
   'matching_progress.shared_pairs': 'Shared',

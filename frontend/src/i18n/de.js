@@ -1942,6 +1942,7 @@ export default {
   'selected_results.result_list': 'Ergebnisliste',
   'selected_results.none': 'Keine Ergebnisse vorhanden.',
   'selected_results.errors': 'Fehler',
+  'selected_results.error_uncertain_provider': 'Der KI-Anbieteraufruf wurde gestartet, aber es wurde kein Ergebnis gespeichert. Die Paarung wurde aus Kostenschutz nicht automatisch wiederholt. Öffne Admin > Batchverarbeitung, wähle die Paarung aus und bestätige den erneuten Versuch; dabei können weitere Anbietergebühren entstehen.',
   'matching_progress.total_pairs': 'Paare gesamt',
   'matching_progress.cached_pairs': 'Aus Cache',
   'matching_progress.shared_pairs': 'Übernommen',

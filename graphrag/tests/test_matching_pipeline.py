@@ -13,20 +13,29 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 
-from matching_api import create_matching_router
+from matching_api import create_matching_router, public_ai_matching_error
 from batch_api import create_batch_router
 from models import CandidateProfileExtraction, JobProfileExtraction, MatchingCandidateInput, MatchingJobInput
 from plugins.billing.service import BillingService, BillingUserClaims
 from services.llm import LLMService
 from services.model_config import ModelConfigService, ModelRuntimeConfig
 from services.matching_pipeline import MatchingRequestCoordinator
-from services.matching_cache import MatchingLeaseLostError, MatchingPairCache, MatchingPendingError
+from services.matching_cache import MatchingEvaluationError, MatchingLeaseLostError, MatchingPairCache, MatchingPendingError
 from services.postgres_store import PostgresStore
 from services.candidate_persistence import persist_candidate_profile
 from services.candidate_identity import DuplicateCandidateError
 from services.candidate_privacy import CandidatePrivacyService
 from services.job_persistence import persist_job_profile
 from fast_cvjob_parsing.app.schemas import CVResponse
+
+
+def test_ai_matching_needs_review_exposes_actionable_message():
+    message = public_ai_matching_error(MatchingEvaluationError(7860, "needs_review"))
+
+    assert "kein Ergebnis gespeichert" in message
+    assert "Admin > Batchverarbeitung" in message
+    assert "Kosten verursachen" in message
+    assert "Matching-Evaluation 7860" not in message
 
 
 @pytest_asyncio.fixture
@@ -1417,6 +1426,9 @@ async def test_selected_matching_continues_after_uncertain_pair_without_replayin
     assert (progress["computedCount"], progress["needsReviewCount"], progress["pendingCount"]) == (2, 1, 0)
     assert (run["result_payload"]["matchedCount"], run["result_payload"]["failedCount"]) == (2, 1)
     assert run["result_payload"]["failures"][0]["candidateId"] == str(env.candidate_id)
+    assert "kein Ergebnis gespeichert" in run["result_payload"]["failures"][0]["error"]
+    assert "Batchverarbeitung" in run["result_payload"]["failures"][0]["error"]
+    assert "Kosten verursachen" in run["result_payload"]["failures"][0]["error"]
     async with await psycopg.AsyncConnection.connect(env.store.database_url) as connection:
         assert await (await connection.execute(
             """SELECT status, attempt FROM matching_pair_evaluations

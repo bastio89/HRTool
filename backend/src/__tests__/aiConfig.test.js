@@ -90,9 +90,11 @@ describe('aiConfig', () => {
           { name: 'chat-model-y' },
           { name: 'chat-model-x' },
           { name: 'Qwen/Qwen3 Embedding 4B' },
-             { name: 'embedding-model-x' },
+          { name: 'embedding-model-x' },
           { name: 'nomic-embed-text' },
           { name: 'bge-m3' },
+          { name: 'bge_multilingual_gemma2' },
+          { name: 'mini_lm_l12_v2' },
           { name: 'openai/text-embedding-3-small' },
         ],
         'embedding',
@@ -100,11 +102,31 @@ describe('aiConfig', () => {
 
       expect(models).toEqual([
         'Qwen/Qwen3 Embedding 4B',
-           'embedding-model-x',
+        'embedding-model-x',
         'nomic-embed-text',
         'bge-m3',
+        'bge_multilingual_gemma2',
+        'mini_lm_l12_v2',
         'openai/text-embedding-3-small',
       ]);
+    });
+  });
+
+  test('filters embedding-only models from the chat model list', () => {
+    jest.doMock('../database', () => ({
+      prepare: () => ({ get: () => undefined }),
+    }));
+
+    jest.isolateModules(() => {
+      const { filterModelsByKind } = require('../aiConfig');
+      const models = filterModelsByKind([
+        { name: 'Qwen/Qwen3.8-27B-FP8' },
+        { name: 'Qwen/Qwen3-Embedding-8B' },
+        { name: 'bge_multilingual_gemma2' },
+        { name: 'mini_lm_l12_v2' },
+      ], 'chat').map((model) => model.name);
+
+      expect(models).toEqual(['Qwen/Qwen3.8-27B-FP8']);
     });
   });
 

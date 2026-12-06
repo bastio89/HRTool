@@ -34,6 +34,11 @@ from models import (
 logger = logging.getLogger(__name__)
 
 
+def _openai_api_base_url(base_url: str) -> str:
+    normalized = base_url.rstrip("/")
+    return normalized if normalized.endswith("/v1") else f"{normalized}/v1"
+
+
 def _normalize_job_skill_items(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         return []
@@ -117,6 +122,8 @@ _ROLE_TITLE_PATTERN = re.compile(
 
 
 class LLMService:
+    RERANK_OUTPUT_TOKEN_LIMIT = 4096
+
     RERANK_INSTRUCTION = (
         "Bewerte die Kandidatinnen und Kandidaten relativ zueinander und erkläre die Rangfolge nachvollziehbar. "
         "Die Antwort muss für jedes Objekt candidate_id, score, explanation, strengths und weaknesses enthalten. "
@@ -232,7 +239,7 @@ class LLMService:
                 "fixed_instruction": self.RERANK_INSTRUCTION,
                 "json_instruction": await frozen._resolve_json_response_instruction(),
                 "generation_parameters": {
-                    "temperature": 0, "max_tokens": 1400,
+                    "temperature": 0, "max_tokens": self.RERANK_OUTPUT_TOKEN_LIMIT,
                     "think": frozen.enable_reasoning if runtime.provider == "ollama" else None,
                 },
                 "schema_version": "selected-pair-v1",
@@ -440,7 +447,7 @@ class LLMService:
 
         if provider == "openrouter":
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            request_url = f"{base_url}/chat/completions"
+            request_url = f"{_openai_api_base_url(base_url)}/chat/completions"
             request_body = {
                 "model": chat_model,
                 "messages": [
@@ -1137,7 +1144,7 @@ class LLMService:
                     await self.before_model_call()
                 if provider == "openrouter":
                     response = await self.client.post(
-                        f"{base_url}/embeddings",
+                        f"{_openai_api_base_url(base_url)}/embeddings",
                         headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
                         json={"model": embedding_model, "input": payload_text},
                     )
@@ -1240,7 +1247,7 @@ class LLMService:
                 },
                 ensure_ascii=True,
             ),
-            num_predict=1400,
+            num_predict=self.RERANK_OUTPUT_TOKEN_LIMIT,
             required_keys=("ranked_candidates",),
             call_context="matching-rerank",
         )

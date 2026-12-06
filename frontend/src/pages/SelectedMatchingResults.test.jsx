@@ -53,6 +53,35 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
     expect(screen.getByText('Bewerber nicht in Neo4j: Embedding-Dienst nicht erreichbar')).toBeTruthy()
   })
 
+  test('shows actionable guidance for legacy uncertain-provider failures', async () => {
+    matchingApi.vectorMatchSelected.mockResolvedValue({
+      results: [],
+      failures: [{ jobId: 2, jobTitle: 'Backend Engineer', candidateId: 9, candidateName: 'Manuel Manuell', error: 'Paarung benötigt manuelle Prüfung' }],
+      selectedCount: 1,
+    })
+    renderPage()
+
+    expect(await screen.findByText(/Der KI-Anbieteraufruf wurde gestartet, aber es wurde kein Ergebnis gespeichert/)).toBeInTheDocument()
+    expect(screen.getByText(/Admin > Batchverarbeitung/)).toBeInTheDocument()
+  })
+
+  test('replaces an internal needs-review evaluation error with retry guidance', async () => {
+    matchingApi.vectorMatchSelected.mockResolvedValue({
+      results: [],
+      failures: [{ jobId: 2, jobTitle: 'Backend Engineer', candidateId: 9, candidateName: 'Manuel Manuell', error: 'Matching-Evaluation 7860: needs_review' }],
+      selectedCount: 1,
+    })
+    renderPage({ mode: 'ai', precomputed: {
+      method: 'ai',
+      results: [],
+      failures: [{ jobId: 2, jobTitle: 'Backend Engineer', candidateId: 9, candidateName: 'Manuel Manuell', error: 'Matching-Evaluation 7860: needs_review' }],
+      selectedCount: 1,
+    } })
+
+    expect(await screen.findByText(/Der KI-Anbieteraufruf wurde gestartet, aber es wurde kein Ergebnis gespeichert/)).toBeInTheDocument()
+    expect(screen.queryByText('Matching-Evaluation 7860: needs_review')).not.toBeInTheDocument()
+  })
+
   test('shows the error message when the 3D matching fails as a whole', async () => {
     matchingApi.vectorMatchSelected.mockRejectedValue(new Error('Keiner der angegebenen Bewerber ist in Neo4j vorhanden: Manuel Manuell'))
     renderPage()

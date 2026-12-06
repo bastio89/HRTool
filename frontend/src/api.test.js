@@ -71,6 +71,16 @@ describe('durable matching client', () => {
     expect(options.signal).toBeInstanceOf(AbortSignal)
   })
 
+  it('requests method-filtered matching history without dropping the abort signal', async () => {
+    fetch.mockResolvedValue(response({ data: [] }))
+    const controller = new AbortController()
+
+    await matchingApi.getHistory({ method: 'ai', signal: controller.signal })
+
+    expect(fetch.mock.calls[0][0]).toBe('/api/matching/history?method=ai')
+    expect(fetch.mock.calls[0][1].signal).toBe(controller.signal)
+  })
+
   it.each(['needs_review', 'failed', 'blocked_credits'])('retains the run and explicit %s instead of returning an empty success', async stage => {
     fetch.mockResolvedValue(response({ runId, stage, errorCode: stage, resultPayload: null }))
     const work = resolveMatchingResult(pending)

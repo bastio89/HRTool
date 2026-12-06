@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -202,6 +203,74 @@ async def test_create_embedding_uses_dynamic_model_config(base_url: str, expecte
     assert captured["url"] == expected_url
 
 
+@pytest.mark.anyio
+async def test_infomaniak_embedding_retries_rate_limit_for_frozen_matching() -> None:
+    service = LLMService(
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        chat_model="chat-model",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        provider="openrouter",
+    )
+    service._matching_frozen = True
+    request = httpx.Request(
+        "POST",
+        "https://api.infomaniak.com/2/ai/114669/openai/v1/embeddings",
+    )
+    limited = httpx.Response(
+        429,
+        headers={"Retry-After": "0"},
+        json={"error": {"message": "rate limited"}},
+        request=request,
+    )
+    success = httpx.Response(
+        200,
+        json={"data": [{"embedding": [0.1, 0.2, 0.3]}]},
+        request=request,
+    )
+    service.client.post = AsyncMock(side_effect=[limited, success])
+
+    try:
+        vector = await service.create_embedding({"entity": "skill", "name": "Eisenleger"}, allow_fallback=False)
+    finally:
+        await service.close()
+
+    assert vector == [0.1, 0.2, 0.3]
+    assert service.client.post.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_infomaniak_embedding_requests_are_serialized() -> None:
+    service = LLMService(
+        base_url="https://api.infomaniak.com/2/ai/114669/openai",
+        chat_model="chat-model",
+        embedding_model="embedding-model",
+        embedding_dimensions=3,
+        provider="openrouter",
+    )
+    active_requests = 0
+    max_active_requests = 0
+
+    async def fake_post(url, headers=None, json=None):
+        nonlocal active_requests, max_active_requests
+        active_requests += 1
+        max_active_requests = max(max_active_requests, active_requests)
+        await asyncio.sleep(0.01)
+        active_requests -= 1
+        return FakeResponse({"data": [{"embedding": [0.1, 0.2, 0.3]}]})
+
+    service.client.post = fake_post
+    try:
+        await asyncio.gather(*(
+            service.create_embedding({"entity": "skill", "name": f"Skill {index}"}, allow_fallback=False)
+            for index in range(3)
+        ))
+    finally:
+        await service.close()
+
+    assert max_active_requests == 1
+
+
 @pytest.mark.parametrize(
     ("payload", "expected_text"),
     [
@@ -251,6 +320,7 @@ async def test_create_embedding_compacts_profiles_for_minilm(
 
     async def fake_post(url, headers=None, json=None, timeout=None):
         captured["json"] = json
+        captured["headers"] = headers
         return FakeResponse({"data": [{"embedding": [0.1, 0.2, 0.3]}]})
 
     service.client.post = fake_post
@@ -264,8 +334,8 @@ async def test_create_embedding_compacts_profiles_for_minilm(
     assert "Werbetext" not in embedding_text
     assert "Berufserfahrung" not in embedding_text
     assert len(embedding_text) <= 255
-    assert captured["headers"] == {"Authorization": "Bearer secret-key"}
-    assert captured["json"]["model"] == "openrouter/embedding-model"
+    assert captured["headers"] == {"Authorization": "Bearer test-key"}
+    assert captured["json"]["model"] == "mini_lm_l12_v2"
     assert config_service.get_embedding_model.await_count == 1
 
 

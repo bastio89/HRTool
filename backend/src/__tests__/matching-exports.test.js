@@ -42,6 +42,7 @@ let backend;
 let backendUuid;
 let data;
 const historyIds = [];
+const matchingRunIds = [];
 
 function insertCandidate(name) {
   return db.prepare('INSERT INTO candidates (name, email, status, tags) VALUES (?, ?, ?, ?)')
@@ -79,9 +80,10 @@ beforeAll(() => {
 });
 
 afterAll(() => {
+  for (const id of matchingRunIds) db.prepare('DELETE FROM matching_runs WHERE id = ?').run(id);
+  for (const id of historyIds) db.prepare('DELETE FROM matching_results WHERE id = ?').run(id);
   db.prepare('DELETE FROM candidates WHERE id IN (?, ?, ?)').run(carla, dario, emil);
   db.prepare('DELETE FROM jobs WHERE id IN (?, ?)').run(backend, data);
-  for (const id of historyIds) db.prepare('DELETE FROM matching_results WHERE id = ?').run(id);
 });
 
 describe('score normalisation', () => {
@@ -427,11 +429,15 @@ describe('matching routes record every pair', () => {
       ],
     });
     expect(res.status).toBe(200);
+    historyIds.push(res.body.id);
 
     const rows = runPairs('ai').sort((a, b) => b.score - a.score);
     expect(rows).toHaveLength(2);
-    expect(rows[0]).toMatchObject({ job_id: firstJob, candidate_id: firstCandidate, score: 88, model: 'qwen3', matching_result_id: null });
-    expect(rows[1]).toMatchObject({ job_id: firstJob, candidate_id: secondCandidate, score: 35 });
+    expect(rows[0]).toMatchObject({ job_id: firstJob, candidate_id: firstCandidate, score: 88, model: 'qwen3', matching_result_id: res.body.id });
+    expect(rows[1]).toMatchObject({ job_id: firstJob, candidate_id: secondCandidate, score: 35, matching_result_id: res.body.id });
+    const historyRow = db.prepare('SELECT results, results_summary FROM matching_results WHERE id = ?').get(res.body.id);
+    expect(JSON.parse(historyRow.results).method).toBe('ai');
+    expect(JSON.parse(historyRow.results_summary)).toMatchObject({ method: 'ai', candidateCount: 2 });
   });
 });
 
@@ -487,6 +493,54 @@ describe('history backfill', () => {
     expect(emilAi[0]).toMatchObject({ job_id: data, score: 77, matching_result_id: aiRun });
     expect(db.prepare('SELECT pairs_recorded FROM matching_results WHERE id = ?').get(adHocRun).pairs_recorded).toBe(1);
     expect(backfillMatchingPairs(db)).toEqual({ runs: 0, stored: 0 });
+  });
+
+  test('backfills completed interactive AI runs into matching history', async () => {
+    const candidateId = insertCandidate(`AI History Candidate ${marker}`);
+    const jobTitle = `AI History Job ${marker}`;
+    const jobId = db.prepare('INSERT INTO jobs (title, description, status) VALUES (?, ?, ?)')
+      .run(jobTitle, 'Test description', 'Offen').lastInsertRowid;
+    const createdAt = new Date().toISOString();
+    const runId = db.prepare(`
+      INSERT INTO matching_runs (source, request_kind, method, stage, target_count, created_at)
+      VALUES ('/match/ki_match_pairs', 'interactive', 'ai', 'completed', 1, ?)
+      RETURNING id
+    `).get(createdAt).id;
+    matchingRunIds.push(runId);
+    try {
+      const evaluationId = db.prepare(`
+        INSERT INTO matching_pair_evaluations
+          (method, candidate_id, job_id, input_fingerprint, status, result_payload, owner_run_id, completed_at)
+        VALUES ('ai', ?, ?, ?, 'succeeded', ?::jsonb, ?, ?)
+        RETURNING id
+      `).get(
+        candidateId,
+        jobId,
+        `ai-history-${marker}`,
+        JSON.stringify({ candidateName: `AI History Candidate ${marker}`, jobTitle, score: 82, method: 'ai' }),
+        runId,
+        createdAt,
+      ).id;
+      db.prepare(`
+        INSERT INTO matching_run_pairs (run_id, method, candidate_id, job_id, evaluation_id, disposition)
+        VALUES (?, 'ai', ?, ?, ?, 'computed')
+      `).run(runId, candidateId, jobId, evaluationId);
+
+      const response = await request(buildApp(admin)).get('/api/matching/history?method=ai');
+      expect(response.status).toBe(200);
+      const historyRow = response.body.data.find(row => row.job_title === jobTitle);
+      expect(historyRow).toMatchObject({
+        job_title: jobTitle,
+        summary: { method: 'ai', candidateCount: 1, topScore: 0.82 },
+      });
+      historyIds.push(historyRow.id);
+    } finally {
+      const historyRow = db.prepare('SELECT id FROM matching_results WHERE matching_run_id = ?').get(runId);
+      if (historyRow) db.prepare('DELETE FROM matching_results WHERE id = ?').run(historyRow.id);
+      db.prepare('DELETE FROM matching_runs WHERE id = ?').run(runId);
+      db.prepare('DELETE FROM candidates WHERE id = ?').run(candidateId);
+      db.prepare('DELETE FROM jobs WHERE id = ?').run(jobId);
+    }
   });
 
   test('removes pairs when the run, the candidate or the job is deleted', () => {

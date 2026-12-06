@@ -353,6 +353,21 @@ export default function MatchingResults() {
 
         <KiDisclaimer feature="matching" className="mb-6" />
 
+        {(matrixData.needsReviewCount > 0 || matrixData.failedPairCount > 0) && (
+          <div role="status" className="p-5 rounded-[20px] bg-[#ff9500]/10 border border-[#ff9500]/20 mb-8">
+            {matrixData.needsReviewCount > 0 && (
+              <p className="text-[15px] font-semibold text-[#a35b00] dark:text-[#ffb340]">
+                {t('history.pairs_needing_review').replace('{count}', matrixData.needsReviewCount)}
+              </p>
+            )}
+            {matrixData.failedPairCount > 0 && (
+              <p className="text-[15px] font-semibold text-[#ff3b30]">
+                {t('history.failed_pairs').replace('{count}', matrixData.failedPairCount)}
+              </p>
+            )}
+          </div>
+        )}
+
         {Array.isArray(matrixData.missing) && matrixData.missing.length > 0 && (
           <div role="status" className="p-5 rounded-[20px] bg-[#ff9500]/10 border border-[#ff9500]/20 mb-8">
             <p className="text-[15px] font-semibold text-[#a35b00] dark:text-[#ffb340]">

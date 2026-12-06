@@ -181,6 +181,7 @@ it('requires explicit provider-cost consent and submits pair target IDs, not eva
   mocks.confirm.mockResolvedValueOnce(false)
   fireEvent.click(screen.getByRole('button', { name: 'Ausgewählte Paare wiederholen' }))
   await waitFor(() => expect(mocks.confirm).toHaveBeenCalled())
+  expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({ confirmLabel: 'Wiederholen' }))
   expect(mocks.retry).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button', { name: 'Ausgewählte Paare wiederholen' }))
   await waitFor(() => expect(mocks.retry).toHaveBeenCalledWith(runId, [101], true))

@@ -12,7 +12,9 @@ const { graphRagRequest, RUN_ID } = require('../graphragRequest');
 // Alle Paarungen eines Laufs landen zusaetzlich in matching_pair_results,
 // damit sie als M x N-Export (Administration -> Datenexport) abrufbar sind.
 // Produktive Schreibfehler werden gemeldet; GraphRAG bestaetigt eigene Writes.
-const { recordMatchingPairsSafely, rememberMatchingRequest, saveMatchingHistory } = require('../matchingPairs');
+const {
+  ensureMatchingPairSchema, recordMatchingPairsSafely, rememberMatchingRequest, saveMatchingHistory,
+} = require('../matchingPairs');
 // 3D-Matching ueber die UUID: vorher fehlende Neo4j-Eintraege nachholen.
 const { ensureGraphNodes } = require('../graphNodes');
 
@@ -399,11 +401,12 @@ function finishMatching(req, remote, context, completedAt = null) {
       strengths: row.strengths || [], weaknesses: row.weaknesses || [], summary: row.summary || '',
     }));
   }
-  const hasHistory = ['ai-run', 'matrix', 'vector'].includes(kind);
+  const hasAiHistory = kind === 'ai-run' || (kind === 'ai-selected' && result.results.length > 0);
+  const hasHistory = hasAiHistory || ['matrix', 'vector'].includes(kind);
   const history = hasHistory ? saveMatchingHistory(db, {
-    runId: result.runId, description: context.description, title: context.title,
-    result: kind === 'ai-run' ? result : compactStoredMatchingResult(result, { direction, engine }),
-    summary: kind === 'ai-run' ? buildMatchingSummary(result) : null, jobId: context.jobId,
+    runId: result.runId, description: context.description || '', title: context.title,
+    result: hasAiHistory ? result : compactStoredMatchingResult(result, { direction, engine }),
+    summary: hasAiHistory ? buildMatchingSummary(result) : null, jobId: context.jobId,
   }) : null;
   if (!history || history.created) {
     recordMatchingPairsSafely(db, result.method, result.matrix || result.results, {
@@ -438,6 +441,10 @@ function finishMatching(req, remote, context, completedAt = null) {
     durationMs: Math.max(0, Date.parse(completedAt || new Date().toISOString()) - context.startedAt), timestamp,
   };
   if (!hasHistory) return result;
+  if (kind === 'ai-selected') return {
+    ...result, id: history.lastInsertRowid, jobTitle: context.title,
+    candidateCount: candidates.length, engine, timestamp,
+  };
   return {
     ...metadata, id: history.lastInsertRowid, jobTitle: context.title, results: result,
     candidateCount: kind === 'ai-run' ? context.selectedCount : candidates.length,
@@ -1001,8 +1008,15 @@ async function runSelectedAiPairs(req, { pairs, weights }) {
         resolvedPairs.push({ jobId: String(job.id), jobTitle: job.title, candidateId: String(candidate.id), candidateName: candidate.name });
       }
     }
+    const selectedJobs = [...jobMap.values()];
     req.matchingContext = matchingContext(req.matchingContext?.kind || 'ai-selected', {
-      ...req.matchingContext, jobs: [...jobMap.values()], candidates: [...candidateMap.values()],
+      ...req.matchingContext,
+      jobs: selectedJobs, candidates: [...candidateMap.values()],
+      title: selectedJobs.length === 1
+        ? selectedJobs[0].title
+        : `KI-Matching (${pairs.length} Paarungen)`,
+      description: selectedJobs.length === 1 ? buildJobDescription(selectedJobs[0]) : '',
+      jobId: selectedJobs.length === 1 ? selectedJobs[0].id : null,
       localFailures, selectedCount: pairs.length,
     });
     if (resolvedPairs.length === 0) {
@@ -1273,6 +1287,159 @@ function serializeMatchingHistoryRow(row) {
   };
 }
 
+function backfillImportedMatchingHistory() {
+  ensureMatchingPairSchema(db);
+  const rows = db.prepare(`
+    WITH eligible_import_runs AS (
+      SELECT r.id, r.source, r.method, r.entity_type, r.entity_id, r.stage, r.target_count, r.created_at
+      FROM matching_runs r
+      WHERE r.request_kind = 'import'
+        AND r.entity_type IN ('job', 'candidate')
+        AND r.stage IN ('completed', 'completed_with_errors', 'needs_review')
+        AND r.error_code IS DISTINCT FROM 'source_deleted'
+        AND NOT EXISTS (
+          SELECT 1 FROM matching_results mr WHERE mr.matching_run_id = r.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM matching_history_dismissals d WHERE d.matching_run_id = r.id
+        )
+      ORDER BY r.created_at DESC
+      LIMIT 50
+    ), eligible_ai_runs AS (
+      SELECT r.id, r.source, r.method, r.entity_type, r.entity_id, r.stage, r.target_count, r.created_at
+      FROM matching_runs r
+      WHERE r.method = 'ai'
+        AND r.request_kind IN ('interactive', 'interactive_selection')
+        AND r.stage IN ('completed', 'completed_with_errors', 'needs_review')
+        AND r.error_code IS DISTINCT FROM 'source_deleted'
+        AND NOT EXISTS (
+          SELECT 1 FROM matching_results mr WHERE mr.matching_run_id = r.id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM matching_history_dismissals d WHERE d.matching_run_id = r.id
+        )
+      ORDER BY r.created_at DESC
+      LIMIT 50
+    ), eligible_runs AS (
+      SELECT * FROM eligible_import_runs
+      UNION ALL
+      SELECT * FROM eligible_ai_runs
+    )
+    SELECT r.id AS run_id, r.source, r.method AS run_method, r.entity_type, r.entity_id,
+      r.stage, r.target_count, r.created_at,
+      p.method, p.candidate_id, p.job_id, p.disposition, p.error_code AS pair_error_code,
+      e.id AS evaluation_id, e.status AS evaluation_status, e.completed_at, e.result_payload,
+      c.name AS candidate_name, c.notes AS candidate_notes,
+      j.title AS job_title, j.description AS job_description
+    FROM eligible_runs r
+    JOIN matching_run_pairs p ON p.run_id = r.id
+    LEFT JOIN matching_pair_evaluations e ON e.id = p.evaluation_id
+    LEFT JOIN candidates c ON c.id = p.candidate_id
+    LEFT JOIN jobs j ON j.id = p.job_id
+    ORDER BY r.created_at DESC, p.id
+  `).all();
+  const runs = new Map();
+  for (const row of rows) {
+    const key = String(row.run_id);
+    if (!runs.has(key)) runs.set(key, { ...row, pairs: [] });
+    runs.get(key).pairs.push(row);
+  }
+
+  for (const run of runs.values()) {
+    const candidates = new Map();
+    const jobs = new Map();
+    const matrix = [];
+    let needsReviewCount = 0;
+    let failedPairCount = 0;
+
+    for (const pair of run.pairs) {
+      const candidateId = Number(pair.candidate_id);
+      const jobId = Number(pair.job_id);
+      if (Number.isInteger(candidateId) && candidateId > 0) {
+        candidates.set(candidateId, { id: candidateId, name: pair.candidate_name || `Bewerber #${candidateId}` });
+      }
+      if (Number.isInteger(jobId) && jobId > 0) {
+        jobs.set(jobId, { id: jobId, title: pair.job_title || `Stelle #${jobId}` });
+      }
+
+      if (pair.disposition === 'needs_review' || pair.disposition === 'preparation_required'
+        || pair.evaluation_status === 'needs_review') needsReviewCount += 1;
+      if (pair.disposition === 'failed' || pair.evaluation_status === 'failed') failedPairCount += 1;
+
+      let payload = pair.result_payload;
+      if (typeof payload === 'string') payload = JSON.parse(payload);
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+        || pair.evaluation_status !== 'succeeded') continue;
+
+      matrix.push({
+        ...payload,
+        method: pair.method,
+        candidateId,
+        jobId,
+        candidateName: payload.candidateName || pair.candidate_name || `Bewerber #${candidateId}`,
+        jobTitle: payload.jobTitle || pair.job_title || `Stelle #${jobId}`,
+        evaluationId: pair.evaluation_id == null ? undefined : Number(pair.evaluation_id),
+        matchedAt: payload.matchedAt || pair.completed_at || run.created_at,
+        cacheStatus: pair.disposition === 'computed' ? 'computed' : 'hit',
+      });
+    }
+
+    const candidateList = [...candidates.values()];
+    const jobList = [...jobs.values()];
+    const job = run.entity_type === 'job' ? jobList.find(item => item.id === Number(run.entity_id)) : null;
+    const candidate = run.entity_type === 'candidate'
+      ? candidateList.find(item => item.id === Number(run.entity_id))
+      : null;
+    const historyJob = job || (jobList.length === 1 ? jobList[0] : null);
+    const title = historyJob?.title || (candidate
+      ? `Bewerber → alle Stellen: ${candidate.name}`
+      : run.run_method === 'ai' ? `KI-Matching (${run.pairs.length} Paarungen)` : `Matching-Lauf ${run.run_id}`);
+    const result = {
+      type: 'matrix',
+      method: run.run_method,
+      engine: run.run_method === 'vector' ? 'python' : null,
+      runId: String(run.run_id),
+      source: run.source,
+      status: run.stage,
+      matchedAt: run.created_at,
+      matrix,
+      candidates: candidateList,
+      jobs: jobList,
+      totalPairCount: run.pairs.length,
+      needsReviewCount,
+      failedPairCount,
+    };
+    const summary = {
+      ...buildMatchingSummary(result),
+      needsReviewCount,
+      failedPairCount,
+      totalPairCount: run.pairs.length,
+    };
+    const history = saveMatchingHistory(db, {
+      runId: String(run.run_id),
+      description: historyJob?.id
+        ? run.pairs.find(pair => Number(pair.job_id) === historyJob.id)?.job_description || ''
+        : '',
+      title,
+      result,
+      summary,
+      jobId: historyJob?.id || null,
+      createdAt: run.created_at,
+    });
+    if (history.created) {
+      recordMatchingPairsSafely(db, run.run_method, matrix, {
+        matchingResultId: history.lastInsertRowid,
+        model: matrix.find(row => row.model)?.model || null,
+        engine: result.engine,
+        matchedAt: run.created_at,
+        jobIds: jobList.map(item => item.id),
+        candidateIds: candidateList.map(item => item.id),
+        strict: false,
+      });
+    }
+  }
+}
+
 function hydrateMatrixCandidateNames(results) {
   if (results?.type !== 'matrix' || !Array.isArray(results.matrix)) return results;
 
@@ -1312,12 +1479,24 @@ function hydrateMatrixCandidateNames(results) {
 
 router.get('/history', (req, res) => {
   try {
+    const method = req.query.method;
+    if (method !== undefined && !['ai', 'vector'].includes(method)) {
+      return res.status(400).json({ error: 'Ungueltige Matching-Methode' });
+    }
+    backfillImportedMatchingHistory();
+    const methodFilter = method ? `
+       WHERE COALESCE(
+         results_summary::jsonb ->> 'method',
+         results::jsonb ->> 'method',
+         results::jsonb -> 'results' -> 0 ->> 'method',
+         results::jsonb -> 'matrix' -> 0 ->> 'method'
+       ) = ?` : '';
     const results = db.prepare(
       `SELECT id, job_title, created_at, results_summary,
         CASE WHEN results_summary IS NULL THEN results ELSE NULL END AS legacy_results,
         human_reviewed, reviewed_by, reviewed_at, review_notes
-       FROM matching_results ORDER BY created_at DESC LIMIT 50`
-    ).all();
+       FROM matching_results${methodFilter} ORDER BY created_at DESC LIMIT 50`
+    ).all(...(method ? [method] : []));
 
     res.json({ data: results.map(serializeMatchingHistoryRow) });
   } catch (error) {
@@ -1380,6 +1559,11 @@ router.delete('/history/:id', (req, res) => {
     const existing = db.prepare('SELECT * FROM matching_results WHERE id = ?').get(req.params.id);
     if (!existing) {
       return res.status(404).json({ error: 'Ergebnis nicht gefunden' });
+    }
+    if (existing.matching_run_id) {
+      ensureMatchingPairSchema(db);
+      db.prepare(`INSERT INTO matching_history_dismissals (matching_run_id)
+        VALUES (?) ON CONFLICT (matching_run_id) DO NOTHING`).run(existing.matching_run_id);
     }
     db.prepare('DELETE FROM matching_results WHERE id = ?').run(req.params.id);
     logAudit(req, 'gelöscht', 'Matching', existing.id, existing.job_title);

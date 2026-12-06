@@ -9,13 +9,39 @@ const HOST_PRESETS = [
   { label: 'Ollama', url: 'http://localhost:11434', provider: 'ollama' },
   { label: 'Ollama (Docker)', url: 'http://host.docker.internal:11434', provider: 'ollama' },
   { label: 'OpenRouter', url: 'https://openrouter.ai/api/v1', provider: 'openai' },
-  { label: 'Infomaniak', url: 'https://api.infomaniak.com/2/ai/114669/openai', provider: 'openai' },
+  { label: 'Infomaniak', url: 'https://api.infomaniak.com', provider: 'openai' },
   { label: 'LM Studio', url: 'http://localhost:1234' },
   { label: 'Jan / llama.cpp', url: 'http://localhost:1337' },
   { label: 'Text Generation WebUI', url: 'http://localhost:5000' },
 ]
 
 const OLLAMA_DEFAULT_BASE_URL = HOST_PRESETS[0].url
+const INFOMANIAK_ROOT_URL = 'https://api.infomaniak.com'
+const INFOMANIAK_PRODUCT_ID_PATTERN = /^[1-9]\d*$/
+
+function isInfomaniakBaseUrl(value) {
+  try {
+    return new URL(value).hostname === 'api.infomaniak.com'
+  } catch {
+    return false
+  }
+}
+
+function getInfomaniakProductId(value) {
+  try {
+    const url = new URL(value)
+    if (url.hostname !== 'api.infomaniak.com') return ''
+    return url.pathname.match(/^\/2\/ai\/([1-9]\d*)\/openai\/?$/)?.[1] || ''
+  } catch {
+    return ''
+  }
+}
+
+function resolveAiBaseUrl(baseUrl, productId) {
+  if (!isInfomaniakBaseUrl(baseUrl)) return baseUrl
+  if (!INFOMANIAK_PRODUCT_ID_PATTERN.test(String(productId || '').trim())) return ''
+  return `https://api.infomaniak.com/2/ai/${String(productId).trim()}/openai`
+}
 
 function shouldSwitchToOllamaBaseUrl(currentUrl) {
   const normalized = String(currentUrl || '').trim().toLowerCase()
@@ -50,6 +76,7 @@ export default function AISettings() {
   const { t } = useI18n()
   const [loading, setLoading] = useState(true)
   const [baseUrl, setBaseUrl] = useState('')
+  const [infomaniakProductId, setInfomaniakProductId] = useState('')
   const [model, setModel] = useState('')
   const [embeddingModel, setEmbeddingModel] = useState('')
   const [apiKey, setApiKey] = useState('')
@@ -77,6 +104,8 @@ export default function AISettings() {
   const [embeddingTestResult, setEmbeddingTestResult] = useState(null)
   const [successMsg, setSuccessMsg] = useState('')
   const [error, setError] = useState('')
+  const isInfomaniak = isInfomaniakBaseUrl(baseUrl)
+  const effectiveBaseUrl = resolveAiBaseUrl(baseUrl, infomaniakProductId)
 
   useEffect(() => { loadConfig() }, [])
 
@@ -84,6 +113,8 @@ export default function AISettings() {
     try {
       const cfg = await settingsApi.getAiConfig()
       setBaseUrl(cfg.baseUrl || '')
+      const configuredProductId = cfg.infomaniakProductId || getInfomaniakProductId(cfg.baseUrl || '')
+      setInfomaniakProductId(configuredProductId)
       setModel(cfg.model || '')
       setEmbeddingModel(cfg.embeddingModel || '')
       setProvider(cfg.provider || 'auto')
@@ -92,9 +123,10 @@ export default function AISettings() {
       setLoggingEnabled(Boolean(cfg.loggingEnabled))
       setSource(cfg.source || { baseUrl: 'default', model: 'default', embeddingModel: 'default' })
       // Load available models for the current host
+      const configuredBaseUrl = resolveAiBaseUrl(cfg.baseUrl || '', configuredProductId)
       await Promise.all([
-        loadModels(cfg.baseUrl, cfg.model, cfg.provider),
-        loadEmbeddingModels(cfg.baseUrl, cfg.embeddingModel, cfg.provider),
+        configuredBaseUrl ? loadModels(configuredBaseUrl, cfg.model, cfg.provider) : Promise.resolve(),
+        configuredBaseUrl ? loadEmbeddingModels(configuredBaseUrl, cfg.embeddingModel, cfg.provider) : Promise.resolve(),
       ])
     } catch (err) {
       setError(err.message)
@@ -169,14 +201,14 @@ export default function AISettings() {
     setTestResult(null)
     setError('')
     try {
-      const testProvider = resolveTestProvider(baseUrl, provider)
-      const res = await settingsApi.testAiConnection(baseUrl, apiKey, testProvider)
+      const testProvider = resolveTestProvider(effectiveBaseUrl, provider)
+      const res = await settingsApi.testAiConnection(effectiveBaseUrl, apiKey, testProvider)
       setTestResult(res)
       if (res.reachable) {
         // Refresh model list from the tested host
         await Promise.all([
-          loadModels(baseUrl, model, testProvider),
-          loadEmbeddingModels(baseUrl, embeddingModel, testProvider),
+          loadModels(effectiveBaseUrl, model, testProvider),
+          loadEmbeddingModels(effectiveBaseUrl, embeddingModel, testProvider),
         ])
       }
     } catch (err) {
@@ -191,8 +223,8 @@ export default function AISettings() {
     setEmbeddingTestResult(null)
     setError('')
     try {
-      const testProvider = resolveTestProvider(baseUrl, provider)
-      const res = await settingsApi.testEmbeddingModel(baseUrl, apiKey, testProvider, embeddingModel, 'Kubernetes')
+      const testProvider = resolveTestProvider(effectiveBaseUrl, provider)
+      const res = await settingsApi.testEmbeddingModel(effectiveBaseUrl, apiKey, testProvider, embeddingModel, 'Kubernetes')
       setEmbeddingTestResult(res)
     } catch (err) {
       setEmbeddingTestResult({ reachable: false, error: err.message })
@@ -206,8 +238,8 @@ export default function AISettings() {
     setLlmTestResult(null)
     setError('')
     try {
-      const testProvider = resolveTestProvider(baseUrl, provider)
-      const res = await settingsApi.testLlmModel(baseUrl, apiKey, testProvider, model, reasoningLevel)
+      const testProvider = resolveTestProvider(effectiveBaseUrl, provider)
+      const res = await settingsApi.testLlmModel(effectiveBaseUrl, apiKey, testProvider, model, reasoningLevel)
       setLlmTestResult(res)
     } catch (err) {
       setLlmTestResult({ reachable: false, error: err.message })
@@ -224,8 +256,12 @@ export default function AISettings() {
       if (!embeddingModel.trim()) {
         throw new Error(t('ai_settings.embedding_model_required'))
       }
+      if (isInfomaniak && !effectiveBaseUrl) {
+        throw new Error(t('ai_settings.infomaniak_product_id_required'))
+      }
       const res = await settingsApi.saveAiConfig({
-        baseUrl: baseUrl.trim(),
+        baseUrl: effectiveBaseUrl.trim(),
+        infomaniakProductId: infomaniakProductId.trim(),
         model: model.trim(),
         embeddingModel: embeddingModel.trim(),
         provider,
@@ -234,6 +270,7 @@ export default function AISettings() {
         ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
       })
       setBaseUrl(res.baseUrl)
+      setInfomaniakProductId(res.infomaniakProductId || infomaniakProductId.trim())
       setModel(res.model)
       setEmbeddingModel(res.embeddingModel || embeddingModel)
       setProvider(res.provider || 'auto')
@@ -257,12 +294,20 @@ export default function AISettings() {
     setTestResult(null)
     setEmbeddingTestResult(null)
     setLlmTestResult(null)
-    loadModels(url, model, presetProvider || provider)
-    loadEmbeddingModels(url, embeddingModel, presetProvider || provider)
+    const requestUrl = resolveAiBaseUrl(url, infomaniakProductId)
+    if (requestUrl) {
+      loadModels(requestUrl, model, presetProvider || provider)
+      loadEmbeddingModels(requestUrl, embeddingModel, presetProvider || provider)
+    } else {
+      setModels([])
+      setManualModel(true)
+      setEmbeddingModels([])
+      setManualEmbeddingModel(true)
+    }
   }
 
   const selectProvider = (value) => {
-    const nextBaseUrl = value === 'ollama' && shouldSwitchToOllamaBaseUrl(baseUrl)
+    const nextBaseUrl = value === 'ollama' && (shouldSwitchToOllamaBaseUrl(baseUrl) || isInfomaniakBaseUrl(baseUrl))
       ? OLLAMA_DEFAULT_BASE_URL
       : baseUrl
     if (nextBaseUrl !== baseUrl) setBaseUrl(nextBaseUrl)
@@ -270,8 +315,34 @@ export default function AISettings() {
     setTestResult(null)
     setEmbeddingTestResult(null)
     setLlmTestResult(null)
-    loadModels(nextBaseUrl, model, value)
-    loadEmbeddingModels(nextBaseUrl, embeddingModel, value)
+    const requestUrl = resolveAiBaseUrl(nextBaseUrl, infomaniakProductId)
+    if (requestUrl) {
+      loadModels(requestUrl, model, value)
+      loadEmbeddingModels(requestUrl, embeddingModel, value)
+    } else {
+      setModels([])
+      setManualModel(true)
+      setEmbeddingModels([])
+      setManualEmbeddingModel(true)
+    }
+  }
+
+  const handleBaseUrlChange = (value) => {
+    setBaseUrl(value)
+    const productId = getInfomaniakProductId(value)
+    if (productId) setInfomaniakProductId(productId)
+    setTestResult(null)
+  }
+
+  const handleProductIdChange = (value) => {
+    setInfomaniakProductId(value)
+    setTestResult(null)
+    setEmbeddingTestResult(null)
+    setLlmTestResult(null)
+    setModels([])
+    setManualModel(true)
+    setEmbeddingModels([])
+    setManualEmbeddingModel(true)
   }
 
   const embeddingStatus = embeddingTesting
@@ -372,13 +443,37 @@ export default function AISettings() {
         <div className="space-y-3">
           <Input
             label={t('ai_settings.host_label')}
-            value={baseUrl}
-            onChange={(e) => { setBaseUrl(e.target.value); setTestResult(null) }}
+            value={isInfomaniak ? INFOMANIAK_ROOT_URL : baseUrl}
+            onChange={(e) => handleBaseUrlChange(e.target.value)}
             placeholder="http://localhost:11434"
             spellCheck={false}
             autoCapitalize="off"
             autoCorrect="off"
           />
+          {isInfomaniak ? (
+            <>
+              <Input
+                label={t('ai_settings.infomaniak_product_id')}
+                value={infomaniakProductId}
+                onChange={(e) => handleProductIdChange(e.target.value)}
+                placeholder="123456"
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+              />
+              <p className="text-[13px] text-gray-500 dark:text-gray-400 ml-2">
+                {t('ai_settings.infomaniak_product_id_hint')}
+              </p>
+              {!effectiveBaseUrl && (
+                <p role="alert" className="text-[13px] text-[#ff3b30] ml-2">
+                  {t('ai_settings.infomaniak_product_id_required')}
+                </p>
+              )}
+              <p className="text-[13px] text-gray-500 dark:text-gray-400 ml-2">
+                {t('ai_settings.infomaniak_url_preview')}: <span className="font-medium">{effectiveBaseUrl || 'https://api.infomaniak.com/2/ai/{ProductID}/openai'}</span>
+              </p>
+            </>
+          ) : null}
           <p className="text-[13px] text-gray-500 dark:text-gray-400 ml-2">
             {t('ai_settings.current_source')}: <span className="font-medium">{sourceLabel(source.baseUrl)}</span>
           </p>
@@ -393,7 +488,7 @@ export default function AISettings() {
                 key={p.url}
                 onClick={() => applyPreset(p.url, p.provider)}
                 className={`px-4 py-2 rounded-full text-[13px] font-medium transition duration-200 cursor-pointer border ${
-                  baseUrl === p.url
+                  (isInfomaniakBaseUrl(p.url) ? isInfomaniak : baseUrl === p.url)
                     ? 'bg-[#0071e3] text-white border-[#0071e3]'
                     : 'bg-[#f5f5f7] dark:bg-[#2c2c2e] text-gray-600 dark:text-gray-300 border-transparent hover:bg-[#e8e8ed] dark:hover:bg-[#3a3a3c]'
                 }`}
@@ -407,7 +502,7 @@ export default function AISettings() {
 
         {/* Test connection */}
         <div className="flex flex-wrap items-center gap-3">
-          <Button variant="secondary" size="sm" onClick={handleTest} disabled={testing || !baseUrl.trim()}>
+          <Button variant="secondary" size="sm" onClick={handleTest} disabled={testing || !effectiveBaseUrl.trim()}>
             {testing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
             {t('ai_settings.test')}
           </Button>
@@ -451,7 +546,7 @@ export default function AISettings() {
             <Bot className="w-5 h-5 text-gray-500 dark:text-gray-400" />
             <h2 className="text-[19px] font-semibold text-black dark:text-white">{t('ai_settings.model_title')}</h2>
           </div>
-          <Button variant="ghost" size="sm" onClick={() => loadModels(baseUrl, model, provider)} disabled={modelsLoading}>
+          <Button variant="ghost" size="sm" onClick={() => loadModels(effectiveBaseUrl, model, provider)} disabled={modelsLoading || !effectiveBaseUrl}>
             {modelsLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
             {t('ai_settings.reload_models')}
           </Button>
@@ -513,7 +608,7 @@ export default function AISettings() {
           </div>
         )}
         <div className="flex flex-wrap items-center gap-3">
-          <Button variant="secondary" size="sm" onClick={handleLlmTest} disabled={llmTesting || !baseUrl.trim() || !model.trim()}>
+          <Button variant="secondary" size="sm" onClick={handleLlmTest} disabled={llmTesting || !effectiveBaseUrl.trim() || !model.trim()}>
             {llmTesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wifi className="w-4 h-4" />}
             LLM testen
           </Button>
@@ -562,7 +657,7 @@ export default function AISettings() {
             <Cpu className="w-5 h-5 text-gray-500 dark:text-gray-400" />
             <h2 className="text-[19px] font-semibold text-black dark:text-white">{t('ai_settings.embedding_model_title')}</h2>
           </div>
-          <Button variant="ghost" size="sm" onClick={() => loadEmbeddingModels(baseUrl, embeddingModel, provider)} disabled={embeddingModelsLoading}>
+          <Button variant="ghost" size="sm" onClick={() => loadEmbeddingModels(effectiveBaseUrl, embeddingModel, provider)} disabled={embeddingModelsLoading || !effectiveBaseUrl}>
             {embeddingModelsLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
             {t('ai_settings.reload_models')}
           </Button>
@@ -624,7 +719,7 @@ export default function AISettings() {
           </div>
         )}
         <div className="flex flex-wrap items-center gap-3">
-          <Button variant="secondary" size="sm" onClick={handleEmbeddingTest} disabled={embeddingTesting || !baseUrl.trim() || !embeddingModel.trim()}>
+          <Button variant="secondary" size="sm" onClick={handleEmbeddingTest} disabled={embeddingTesting || !effectiveBaseUrl.trim() || !embeddingModel.trim()}>
             {embeddingTesting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
             Testen
           </Button>
@@ -645,7 +740,7 @@ export default function AISettings() {
 
       {/* Save bar */}
       <div className="flex flex-wrap items-center gap-4">
-        <Button variant="dark" onClick={handleSave} disabled={saving || !baseUrl.trim() || !model.trim() || !embeddingModel.trim()}>
+        <Button variant="dark" onClick={handleSave} disabled={saving || !effectiveBaseUrl.trim() || !model.trim() || !embeddingModel.trim()}>
           {saving ? <Loader2 className="w-5 h-5 animate-spin" /> : <Check className="w-5 h-5" />}
           {t('ai_settings.save')}
         </Button>

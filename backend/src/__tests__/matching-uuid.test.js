@@ -253,9 +253,24 @@ describe('KI matching of selected pairs', () => {
       )`);
       db.exec('ALTER TABLE matching_runs ADD COLUMN IF NOT EXISTS client_context JSONB');
       db.exec('ALTER TABLE matching_runs ADD COLUMN IF NOT EXISTS result_payload JSONB');
+      db.exec(`CREATE TABLE IF NOT EXISTS matching_pair_evaluations (
+        id BIGSERIAL PRIMARY KEY, method TEXT NOT NULL, candidate_id BIGINT NOT NULL REFERENCES candidates(id) ON DELETE CASCADE,
+        job_id BIGINT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE, input_fingerprint TEXT NOT NULL,
+        status TEXT NOT NULL, result_payload JSONB, model_snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
+        completed_at TIMESTAMPTZ, UNIQUE (method, candidate_id, job_id, input_fingerprint)
+      )`);
+      db.exec(`CREATE TABLE IF NOT EXISTS matching_run_pairs (
+        id BIGSERIAL PRIMARY KEY, run_id UUID NOT NULL REFERENCES matching_runs(id) ON DELETE CASCADE,
+        method TEXT NOT NULL, candidate_id BIGINT NOT NULL, job_id BIGINT NOT NULL,
+        evaluation_id BIGINT REFERENCES matching_pair_evaluations(id) ON DELETE SET NULL,
+        disposition TEXT NOT NULL DEFAULT 'pending', error_code TEXT,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (run_id, method, candidate_id, job_id)
+      )`);
     });
     afterAll(() => {
       for (const runId of runIds) {
+        db.prepare('DELETE FROM matching_history_dismissals WHERE matching_run_id = ?').run(runId);
         db.prepare('DELETE FROM matching_results WHERE matching_run_id = ?').run(runId);
         db.prepare('DELETE FROM matching_runs WHERE id = ?').run(runId);
       }
@@ -268,6 +283,68 @@ describe('KI matching of selected pairs', () => {
       runIds.push(id);
       return id;
     }
+
+    test('backfills completed import runs into history and preserves review status', async () => {
+      const firstCandidateId = insertCandidate('Imported First Candidate');
+      const secondCandidateId = insertCandidate('Imported Review Candidate');
+      const jobId = insertJob('Imported Job History');
+      const runId = randomUUID();
+      runIds.push(runId);
+      db.prepare(`INSERT INTO matching_runs
+        (id, source, request_kind, method, entity_type, entity_id, stage, target_count, created_at)
+        VALUES (?, 'Jobs.ch-import', 'import', 'vector', 'job', ?, 'completed', 2, CURRENT_TIMESTAMP - INTERVAL '1 hour')`)
+        .run(runId, jobId);
+      const evaluationId = db.prepare(`INSERT INTO matching_pair_evaluations
+        (method, candidate_id, job_id, input_fingerprint, status, result_payload, completed_at)
+        VALUES ('vector', ?, ?, ?, 'succeeded', ?::jsonb, CURRENT_TIMESTAMP) RETURNING id`)
+        .get(firstCandidateId, jobId, randomUUID(), JSON.stringify({
+          method: 'vector',
+          score: 78,
+          hardSkillScore: 0.8,
+          softSkillScore: 0.6,
+          summary: 'Passende Skills gefunden',
+          matchedSkills: [],
+        })).id;
+      db.prepare(`INSERT INTO matching_run_pairs (run_id, method, candidate_id, job_id, evaluation_id, disposition)
+        VALUES (?, 'vector', ?, ?, ?, 'computed')`).run(runId, firstCandidateId, jobId, evaluationId);
+      db.prepare(`INSERT INTO matching_run_pairs (run_id, method, candidate_id, job_id, disposition)
+        VALUES (?, 'vector', ?, ?, 'needs_review')`).run(runId, secondCandidateId, jobId);
+
+      const response = await request(app()).get('/api/matching/history');
+      expect(response.status).toBe(200);
+      const history = response.body.data.find(item => item.summary.runId === runId);
+      expect(history).toMatchObject({
+        job_title: `Imported Job History ${marker}`,
+        summary: {
+          method: 'vector',
+          candidateCount: 2,
+          needsReviewCount: 1,
+          totalPairCount: 2,
+          topCandidates: [expect.objectContaining({ candidateName: expect.stringContaining('Imported First Candidate') })],
+        },
+      });
+
+      const stored = db.prepare('SELECT * FROM matching_results WHERE matching_run_id = ?').get(runId);
+      expect(stored).toBeDefined();
+      expect(JSON.parse(stored.results)).toMatchObject({
+        type: 'matrix',
+        needsReviewCount: 1,
+        matrix: [expect.objectContaining({ candidateId: firstCandidateId, jobId, evaluationId })],
+      });
+      expect(new Date(stored.created_at).getTime()).toBe(
+        new Date(db.prepare('SELECT created_at FROM matching_runs WHERE id = ?').get(runId).created_at).getTime(),
+      );
+      expect(Number(db.prepare('SELECT COUNT(*) AS count FROM matching_pair_results WHERE matching_result_id = ?')
+        .get(stored.id).count)).toBe(1);
+
+      const repeated = await request(app()).get('/api/matching/history');
+      expect(repeated.body.data.filter(item => item.summary.runId === runId)).toHaveLength(1);
+      expect(Number(db.prepare('SELECT COUNT(*) AS count FROM matching_results WHERE matching_run_id = ?').get(runId).count)).toBe(1);
+
+      expect((await request(app()).delete(`/api/matching/history/${stored.id}`)).status).toBe(200);
+      const afterDelete = await request(app()).get('/api/matching/history');
+      expect(afterDelete.body.data.some(item => item.summary.runId === runId)).toBe(false);
+    });
 
     test.each([
       ['/vectormatch', '/match/vectormatch', 'vector'],

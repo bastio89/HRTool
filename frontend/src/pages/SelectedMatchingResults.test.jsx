@@ -100,12 +100,12 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
     })
     matchingApi.runSelected.mockRejectedValue(new Error('AI-Modell nicht erreichbar'))
     renderPage()
-    expect(await screen.findByRole('img', { name: 'Skill-Abdeckung: 50%' })).toBeTruthy()
+    expect(await screen.findByRole('img', { name: 'Skill-Matching: 50%' })).toBeTruthy()
     expect(screen.getByText('Muss-Skills fehlen')).toBeTruthy()
     expect(screen.getByText('Anna deckt 1/2 erforderliche Skills ab.')).toBeInTheDocument()
     expect(screen.getByText(/fehlende Muss-Skills setzen ihn nicht auf 0 %/)).toBeInTheDocument()
     expect(screen.getByText('SQL: Semantische Ähnlichkeit 0.7000 liegt unter dem Cutoff 0.75.')).toBeInTheDocument()
-    const start = screen.getByRole('button', { name: 'AI-Matching für Auswahl' })
+    const start = screen.getByRole('button', { name: 'KI-Matching für Auswahl' })
     expect(start.disabled).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: 'Auswählen: Anna Muster' }))
     fireEvent.click(start)
@@ -117,6 +117,29 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
       onProgress: expect.any(Function),
     }))
     expect(await screen.findByRole('alert')).toHaveTextContent('AI-Modell nicht erreichbar')
+  })
+
+  test('renders AI results returned directly after rerunning selected skill pairs', async () => {
+    matchingApi.vectorMatchSelected.mockResolvedValue({
+      method: 'vector',
+      results: [{ ...pairs[0], method: 'vector', score: 60, hardSkillScore: 0.6, softSkillScore: 0.4 }],
+      failures: [],
+    })
+    matchingApi.runSelected.mockResolvedValue({
+      method: 'ai',
+      results: [{ ...pairs[0], method: 'ai', score: 85, qualified: null }],
+      failures: [],
+      selectedCount: 1,
+    })
+    renderPage()
+
+    await screen.findByText('Anna Muster')
+    fireEvent.click(screen.getByRole('button', { name: 'Auswählen: Anna Muster' }))
+    fireEvent.click(screen.getByRole('button', { name: 'KI-Matching für Auswahl' }))
+
+    expect(await screen.findByText('KI-Matching: Auswahl')).toBeInTheDocument()
+    expect(screen.queryByText('Die Matching-Antwort enthält keine vollständige Ergebnisliste.')).not.toBeInTheDocument()
+    expect(matchingApi.runSelected).toHaveBeenCalledTimes(1)
   })
 
   test('AI percentages remain distinct from the skill score and each pair shows its skill result', async () => {
@@ -132,7 +155,7 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
         { ...pairs[1], method: 'ai', score: null, vectorScore: 0.85 },
       ], failures: [],
     } })
-    expect(await screen.findByText('AI-Matching: Auswahl')).toBeTruthy()
+    expect(await screen.findByText('KI-Matching: Auswahl')).toBeTruthy()
     expect(screen.getAllByText('1%').length).toBeGreaterThan(0)
     expect(screen.getByRole('img', { name: 'Skill-Matching: 55%' })).toBeInTheDocument()
     expect(screen.getByText('HardSkill: 0.600')).toBeInTheDocument()
@@ -195,7 +218,7 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
     let page
     await act(async () => { page = renderPage({ precomputed: skillResponse }) })
     fireEvent.click(screen.getByRole('button', { name: 'Auswählen: Anna Muster' }))
-    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'AI-Matching für Auswahl' })) })
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'KI-Matching für Auswahl' })) })
     expect(screen.getByRole('link', { name: runId })).toBeInTheDocument()
     page.unmount()
     expect(activeSignal.aborted).toBe(true)
@@ -207,7 +230,7 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
     vi.stubGlobal('fetch', fetchMock)
     let restored
     await act(async () => { restored = renderPage({ precomputed: skillResponse, preserveStorage: true }) })
-    expect(screen.queryByText('Skill-Abdeckung: 80%')).not.toBeInTheDocument()
+    expect(screen.queryByText('Skill-Matching: 80%')).not.toBeInTheDocument()
     await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
     expect(screen.getAllByText('1%').length).toBeGreaterThan(0)
     expect(screen.queryByText('80%')).not.toBeInTheDocument()
@@ -217,7 +240,7 @@ describe('SelectedMatchingResults – 3D-Matching', () => {
     restored.unmount()
     await act(async () => { renderPage({ precomputed: skillResponse, preserveStorage: true }) })
     expect(screen.getAllByText('1%').length).toBeGreaterThan(0)
-    expect(screen.queryByText('Skill-Abdeckung: 80%')).not.toBeInTheDocument()
+    expect(screen.queryByText('Skill-Matching: 80%')).not.toBeInTheDocument()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(matchingApi.runSelected).toHaveBeenCalledTimes(1)
   })

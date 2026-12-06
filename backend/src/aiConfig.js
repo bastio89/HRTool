@@ -53,6 +53,7 @@ function getAiConfig() {
   const config = modelConfigService.getAiConfig();
   return {
     baseUrl: config.baseUrl,
+    infomaniakProductId: config.infomaniakProductId,
     model: config.model,
     embeddingModel: config.embeddingModel,
     provider: config.provider,

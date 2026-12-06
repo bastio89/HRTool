@@ -53,10 +53,14 @@ function ensureMatchingPairSchema(db) {
   db.exec('ALTER TABLE matching_results ADD COLUMN IF NOT EXISTS matching_run_id UUID');
   db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS uq_matching_results_matching_run
     ON matching_results (matching_run_id) WHERE matching_run_id IS NOT NULL`);
+  db.exec(`CREATE TABLE IF NOT EXISTS matching_history_dismissals (
+    matching_run_id UUID PRIMARY KEY,
+    dismissed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+  )`);
   readyDatabases.add(db);
 }
 
-function saveMatchingHistory(db, { runId = null, description, title, result, summary = null, jobId = null }) {
+function saveMatchingHistory(db, { runId = null, description, title, result, summary = null, jobId = null, createdAt = null }) {
   ensureMatchingPairSchema(db);
   return db.transaction(() => {
     if (runId) {
@@ -65,10 +69,10 @@ function saveMatchingHistory(db, { runId = null, description, title, result, sum
       if (!run) throw Object.assign(new Error('Matching-Lauf ist nicht mehr verfuegbar'), { status: 409 });
     }
     const inserted = db.prepare(`
-      INSERT INTO matching_results (job_description, job_title, results, results_summary, job_id, matching_run_id)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO matching_results (job_description, job_title, results, results_summary, job_id, matching_run_id, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, COALESCE(?::timestamptz, CURRENT_TIMESTAMP))
       ON CONFLICT (matching_run_id) WHERE matching_run_id IS NOT NULL DO NOTHING RETURNING id
-    `).get(description, title, JSON.stringify(result), summary ? JSON.stringify(summary) : null, jobId, runId);
+    `).get(description, title, JSON.stringify(result), summary ? JSON.stringify(summary) : null, jobId, runId, createdAt);
     if (inserted) return { lastInsertRowid: inserted.id, created: true };
     const existing = db.prepare('SELECT id FROM matching_results WHERE matching_run_id = ?').get(runId);
     if (!existing) throw new Error('Matching-Historie konnte nicht gelesen werden');

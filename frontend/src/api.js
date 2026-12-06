@@ -353,7 +353,10 @@ export const matchingApi = {
     notifyCreditRefresh({ source: 'matchingApi.runSelected' });
     return result;
   },
-  getHistory: (options = {}) => request('/matching/history', options),
+  getHistory: ({ method, ...options } = {}) => request(
+    `/matching/history${method ? `?method=${encodeURIComponent(method)}` : ''}`,
+    options,
+  ),
   getRun: (runId, options = {}) => request(`/matching/runs/${encodeURIComponent(runId)}`, options),
   getResult: (id, options = {}) => request(`/matching/history/${id}`, options),
   deleteResult: (id) => request(`/matching/history/${id}`, { method: 'DELETE' }),

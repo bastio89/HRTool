@@ -43,6 +43,7 @@ describe('aiConfig', () => {
       const { getAiConfig } = require('../aiConfig');
       expect(getAiConfig()).toEqual({
         baseUrl: 'https://openrouter.ai/api/v1',
+        infomaniakProductId: '',
         model: 'settings-chat-model',
         embeddingModel: 'settings-embedding-model',
         provider: 'openrouter',

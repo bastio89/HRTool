@@ -127,7 +127,8 @@ function BatchAdministration() {
   const resetPairs = () => { setSelectedIds([]); setPairCursor(null); setRetryError('') }
   const retry = async () => {
     if (!selected.length || !(await confirm({
-      title: t('batches.retry'), message: t('batches.retry_warning'), tone: 'warning',
+      title: t('batches.retry'), message: t('batches.retry_warning'),
+      confirmLabel: t('batches.retry_confirm'), tone: 'warning',
     }))) return
     setRetrying(true)
     setRetryError('')

@@ -13,6 +13,7 @@ import os
 import re
 from time import perf_counter
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 import psycopg
@@ -173,6 +174,7 @@ class LLMService:
         self.prompt_service = prompt_service
         self._matching_frozen = False
         self._owns_client = True
+        self._infomaniak_embedding_semaphore = asyncio.Semaphore(1)
         self.before_model_call: Callable[[], Awaitable[None]] | None = None
         self._static_chat_config = ModelRuntimeConfig(
             task="chat",
@@ -1240,23 +1242,29 @@ class LLMService:
             payload.get("name"),
         )
         can_fallback = not self._matching_frozen and (allow_fallback or provider == "ollama")
-        max_attempts = 1 if self._matching_frozen else 3
+        max_attempts = 3
         auth_refresh_attempted = False
         for attempt in range(1, max_attempts + 1):
             try:
-                if self.before_model_call is not None:
-                    await self.before_model_call()
-                if provider == "openrouter":
-                    response = await self.client.post(
-                        f"{_openai_api_base_url(base_url)}/embeddings",
-                        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
-                        json={"model": embedding_model, "input": payload_text},
-                    )
-                else:
-                    response = await self.client.post(
+                async def send_request() -> httpx.Response:
+                    if self.before_model_call is not None:
+                        await self.before_model_call()
+                    if provider == "openrouter":
+                        return await self.client.post(
+                            f"{_openai_api_base_url(base_url)}/embeddings",
+                            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+                            json={"model": embedding_model, "input": payload_text},
+                        )
+                    return await self.client.post(
                         f"{base_url}/api/embeddings",
                         json={"model": embedding_model, "prompt": payload_text},
                     )
+
+                if provider == "openrouter" and urlsplit(base_url).hostname == "api.infomaniak.com":
+                    async with self._infomaniak_embedding_semaphore:
+                        response = await send_request()
+                else:
+                    response = await send_request()
                 response.raise_for_status()
                 data = response.json()
                 embedding = data.get("embedding")
@@ -1287,9 +1295,16 @@ class LLMService:
                             bool(api_key),
                         )
                         continue
-                should_retry = status_code in {429, 500, 502, 503, 504} and attempt < max_attempts
+                should_retry = attempt < max_attempts and (
+                    status_code == 429
+                    or (not self._matching_frozen and status_code in {500, 502, 503, 504})
+                )
                 if should_retry:
-                    delay_seconds = 0.75 * attempt
+                    retry_after = exc.response.headers.get("Retry-After")
+                    try:
+                        delay_seconds = max(0.0, float(retry_after)) if retry_after is not None else 0.75 * attempt
+                    except ValueError:
+                        delay_seconds = 0.75 * attempt
                     logger.warning(
                         "embedding_retry provider=%s model=%s attempt=%s/%s status=%s delay=%.2fs",
                         provider,

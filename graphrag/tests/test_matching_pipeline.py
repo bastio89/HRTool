@@ -1349,7 +1349,25 @@ async def durable_requests(stored_matching_pair, matching_actor, monkeypatch):
 
     await llm.client.aclose()
     llm.client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
-    catalog = SimpleNamespace(postgres_store=store, get_esco_concepts_for_aliases=AsyncMock(return_value=[]))
+    skill_embeddings = {}
+
+    async def compare_skill_vectors(need_names, candidate_names):
+        return {
+            (need.lower(), candidate.lower()): float(need.lower() == candidate.lower())
+            for need in need_names
+            for candidate in candidate_names
+        }
+
+    async def store_skill_embeddings(values, _config_key):
+        skill_embeddings.update(values)
+
+    catalog = SimpleNamespace(
+        postgres_store=store,
+        get_esco_concepts_for_aliases=AsyncMock(return_value=[]),
+        get_skill_embeddings=AsyncMock(return_value=skill_embeddings),
+        store_skill_embeddings=store_skill_embeddings,
+        compare_skill_vectors=compare_skill_vectors,
+    )
     coordinator = MatchingRequestCoordinator(store)
     app = FastAPI()
     app.include_router(create_matching_router(llm, catalog, matching_requests=coordinator))

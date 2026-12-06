@@ -30,8 +30,40 @@ import services.linkedin_people_search as linkedin_people_search_module
 from services.linkedin_people_search import LinkedInPeopleSearchService
 from services.matching_orchestrator import MatchingOrchestrator
 from services.postgres_store import PostgresStore
-from services.skill_matching import SkillMatchingService
+from services.skill_matching import SkillMatchingService, cosine_similarity
 from services.db import Neo4jService
+
+
+def _skill_catalog(concepts: list[dict[str, object]] | None = None) -> SimpleNamespace:
+    embeddings: dict[str, list[float]] = {}
+
+    async def get_concepts(_aliases: list[str]) -> list[dict[str, object]]:
+        return concepts or []
+
+    async def get_embeddings(names: list[str], _config_key: str) -> dict[str, list[float]]:
+        return {name: embeddings[name] for name in names if name in embeddings}
+
+    async def store_embeddings(values: dict[str, list[float]], _config_key: str) -> None:
+        embeddings.update(values)
+
+    async def compare_vectors(
+        needs: list[str],
+        candidates: list[str],
+    ) -> dict[tuple[str, str], float]:
+        return {
+            (need.lower(), candidate.lower()): cosine_similarity(
+                embeddings[need.lower()], embeddings[candidate.lower()],
+            )
+            for need in needs
+            for candidate in candidates
+        }
+
+    return SimpleNamespace(
+        get_esco_concepts_for_aliases=get_concepts,
+        get_skill_embeddings=get_embeddings,
+        store_skill_embeddings=store_embeddings,
+        compare_skill_vectors=compare_vectors,
+    )
 
 
 @pytest.mark.anyio
@@ -55,9 +87,9 @@ async def test_unfiltered_loader_keeps_alias_only_candidates_and_priorities(monk
     monkeypatch.setattr(service, "stage1_filter_candidates", legacy)
     loaded_jobs, loaded_candidates = await service.get_skill_matching_inputs(job_ids=["job"])
     service.get_candidates_for_vectormatch.assert_awaited_once_with(["alias-only", "no-skills"])
-    catalog = SimpleNamespace(get_esco_concepts_for_aliases=AsyncMock(return_value=[
+    catalog = _skill_catalog([
         {"uri": "skill:python", "preferred_label": "Python", "aliases": ["Python programming"]},
-    ]))
+    ])
     store = AsyncMock(spec=PostgresStore)
     llm = SimpleNamespace(
         create_embedding=AsyncMock(return_value=[1.0, 0.0]),
@@ -191,7 +223,7 @@ def _ai_orchestrator(matching_cache_doubles):
         ])),
     )
     skills = SkillMatchingService(
-        llm, SimpleNamespace(get_esco_concepts_for_aliases=AsyncMock(return_value=[])),
+        llm, _skill_catalog(),
     )
     matching_cache_doubles(store, llm, candidate={
         "name": "Ada", "text": {
@@ -293,7 +325,7 @@ async def test_external_matrix_preserves_candidate_name(monkeypatch, matching_ca
     monkeypatch.setattr(BillingService, "charge", AsyncMock())
     app = FastAPI()
     app.include_router(create_matching_router(
-        llm, SimpleNamespace(postgres_store=store, get_esco_concepts_for_aliases=AsyncMock(return_value=[])),
+        llm, SimpleNamespace(postgres_store=store, **vars(_skill_catalog())),
     ))
     transport = ASGITransport(app=app)
 
@@ -953,7 +985,7 @@ async def test_selected_ai_endpoint_reports_pair_errors_without_legacy_fallback(
         store.complete_matching_evaluation.side_effect = RuntimeError("Paarpersistenz fehlgeschlagen")
     app = FastAPI()
     app.include_router(create_matching_router(
-        llm, SimpleNamespace(postgres_store=store, get_esco_concepts_for_aliases=AsyncMock(return_value=[])),
+        llm, SimpleNamespace(postgres_store=store, **vars(_skill_catalog())),
     ))
     pairs = [] if scenario == "empty" else [
         {"jobId": "job-2", "candidateId": "candidate-7"},

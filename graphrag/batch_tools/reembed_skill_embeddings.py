@@ -74,17 +74,24 @@ def _print_config() -> None:
     print(f"Chat Model: {settings.resolved_chat_model}")
 
 
-async def _load_skills(db_service: Neo4jService, only_missing: bool) -> list[dict[str, Any]]:
+async def _load_skills(
+    db_service: Neo4jService,
+    only_missing: bool,
+    config_key: str,
+) -> list[dict[str, Any]]:
     query = """
     MATCH (s:Skill)
-    WHERE $only_missing = false OR s.embedding IS NULL
+    WHERE $only_missing = false
+       OR s.embedding IS NULL
+       OR s.embeddingConfigKey IS NULL
+       OR s.embeddingConfigKey <> $config_key
     RETURN toLower(s.name) AS name,
            s.category AS category,
            s.embedding AS embedding
     ORDER BY name
     """
     async with db_service.driver.session() as session:
-        result = await session.run(query, only_missing=only_missing)
+        result = await session.run(query, only_missing=only_missing, config_key=config_key)
         rows = await result.data()
     return [row for row in rows if str(row.get("name") or "").strip()]
 
@@ -103,7 +110,8 @@ async def _write_skill_embeddings(db_service: Neo4jService, rows: list[dict[str,
     query = """
     UNWIND $rows AS row
     MATCH (s:Skill {name: row.name})
-    SET s.embedding = row.embedding
+    SET s.embedding = row.embedding,
+        s.embeddingConfigKey = row.config_key
     """
     written = 0
     async with db_service.driver.session() as session:
@@ -143,19 +151,22 @@ async def run(args: argparse.Namespace) -> int:
     )
 
     try:
-        skills = await _load_skills(db_service, args.only_missing)
+        frozen_llm, _ = await llm_service.freeze_matching("vector")
+        config_key = await frozen_llm.get_embedding_cache_key()
+        skills = await _load_skills(db_service, args.only_missing, config_key)
         print()
         print(f"Found {len(skills)} skills to refresh.")
         if not skills:
             return 0
 
         skill_names = [str(row["name"]) for row in skills]
-        embeddings = await _build_skill_embeddings(llm_service, skill_names)
+        embeddings = await _build_skill_embeddings(frozen_llm, skill_names)
 
         update_rows = [
             {
                 "name": name,
                 "embedding": embeddings[name],
+                "config_key": config_key,
             }
             for name in skill_names
             if name in embeddings

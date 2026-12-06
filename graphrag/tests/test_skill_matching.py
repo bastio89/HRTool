@@ -26,10 +26,44 @@ class _FakeCatalog:
     def __init__(self, concepts: list[dict[str, object]]) -> None:
         self.concepts = concepts
         self.requested_aliases: list[str] = []
+        self.embeddings: dict[str, list[float]] = {}
+        self.embedding_config_keys: dict[str, str] = {}
+        self.similarities: dict[tuple[str, str], float] = {}
+        self.similarity_requests: list[tuple[list[str], list[str]]] = []
 
     async def get_esco_concepts_for_aliases(self, aliases: list[str]) -> list[dict[str, object]]:
         self.requested_aliases = aliases
         return self.concepts
+
+    async def get_skill_embeddings(self, skill_names: list[str], config_key: str) -> dict[str, list[float]]:
+        return {
+            name: self.embeddings[name]
+            for name in skill_names
+            if name in self.embeddings and self.embedding_config_keys.get(name) == config_key
+        }
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        config_key: str,
+    ) -> None:
+        self.embeddings.update(skill_embeddings)
+        self.embedding_config_keys.update({name: config_key for name in skill_embeddings})
+
+    async def compare_skill_vectors(
+        self,
+        need_skill_names: list[str],
+        candidate_skill_names: list[str],
+    ) -> dict[tuple[str, str], float]:
+        self.similarity_requests.append((need_skill_names, candidate_skill_names))
+        return {
+            (need.lower(), candidate.lower()): self.similarities.get(
+                (need, candidate),
+                cosine_similarity(self.embeddings[need.lower()], self.embeddings[candidate.lower()]),
+            )
+            for need in need_skill_names
+            for candidate in candidate_skill_names
+        }
 
 
 class _MapEmbedding:
@@ -94,6 +128,7 @@ async def test_orchestrator_preserves_partial_coverage_and_reports_missing_manda
     assert result.categories["SoftSkill"].score == 0
     assert len(result.result.matrix) == 2
     assert result.method == "vector"
+    assert len(orchestrator.skill_service.db_service.similarity_requests) == 1
 
     empty = await orchestrator.match_skills(
         [{"name": "Python", "category": "SoftSkill", "priority": "NiceToHave"}], [],
@@ -201,7 +236,7 @@ async def test_stored_matrix_reuses_full_results_across_id_forms_and_only_comput
 
 
 @pytest.mark.anyio
-async def test_resolve_skills_uses_canonical_labels_and_informative_descriptions() -> None:
+async def test_resolve_skills_preserves_esco_resolution_and_embeds_raw_name() -> None:
     catalog = _FakeCatalog(
         [
             {
@@ -224,13 +259,26 @@ async def test_resolve_skills_uses_canonical_labels_and_informative_descriptions
     assert resolved[0].resolution_status == "resolved"
     assert resolved[0].esco_uri == "https://example.test/skill/python"
     embedding.assert_awaited_once_with(
-        {
-            "entity": "skill",
-            "name": "Python programming",
-            "description": "Use the Python programming language.",
-        },
+        {"entity": "skill", "name": "Coding with Python"},
         allow_fallback=False,
     )
+
+
+@pytest.mark.anyio
+async def test_resolve_skills_reuses_stored_vectors_without_provider_calls() -> None:
+    catalog = _FakeCatalog([])
+    embedding = AsyncMock(return_value=[1.0, 0.0])
+    service = SkillMatchingService(
+        llm_service=type("EmbeddingService", (), {"create_embedding": embedding})(),
+        db_service=catalog,
+    )
+
+    await service.resolve_skills(["Python"])
+    embedding.reset_mock()
+    resolved = await service.resolve_skills([" python "])
+
+    embedding.assert_not_awaited()
+    assert resolved[0].embedding == (1.0, 0.0)
 
 
 @pytest.mark.anyio
@@ -284,10 +332,8 @@ async def test_matching_uses_global_assignment_instead_of_greedy_skill_reuse(mon
         ("Need B", "Candidate Y"): 0.74,
     }
 
-    def compare(left, right):
-        return SkillSimilarity(similarities[(left.name, right.name)], "semantic")
-
-    monkeypatch.setattr("services.skill_matching.compare_skills", compare)
+    catalog = _FakeCatalog([])
+    catalog.similarities = similarities
     service = SkillMatchingService(
         _MapEmbedding({
             "Need A": [1.0, 0.0],
@@ -295,7 +341,7 @@ async def test_matching_uses_global_assignment_instead_of_greedy_skill_reuse(mon
             "Candidate X": [1.0, 0.0],
             "Candidate Y": [1.0, 0.0],
         }),
-        _FakeCatalog([]),
+        catalog,
     )
 
     result = await service.match(

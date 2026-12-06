@@ -203,10 +203,15 @@ export async function resolveMatchingResult(initial, { signal, onProgress } = {}
     if (signal?.aborted) throw new DOMException('Matching-Abfrage abgebrochen', 'AbortError');
     onProgress?.(current);
     if (['completed', 'completed_with_errors'].includes(current.stage)) {
-      if (!current.resultPayload || (!Array.isArray(current.resultPayload.results) && !Array.isArray(current.resultPayload.matrix))) {
+      const payload = current.resultPayload;
+      const hasResultRows = Array.isArray(payload?.results)
+        || Array.isArray(payload?.matrix)
+        || Array.isArray(payload?.results?.results)
+        || Array.isArray(payload?.results?.matrix);
+      if (!hasResultRows) {
         throw Object.assign(new Error('Matching-Abschluss ohne vollstaendiges Ergebnis'), { runId, progress: current });
       }
-      return current.resultPayload;
+      return payload;
     }
     if (['failed', 'needs_review', 'blocked_credits'].includes(current.stage)) {
       throw Object.assign(new Error(current.errorCode || `Matching: ${current.stage}`), {

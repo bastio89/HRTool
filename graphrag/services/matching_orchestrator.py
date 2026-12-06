@@ -105,9 +105,33 @@ class MatchingRuntimeProvider(AiRanker, EmbeddingProvider, Protocol):
 @dataclass(frozen=True)
 class FrozenMatchingCatalog:
     concepts_json: str
+    vector_store: Any | None = None
 
     async def get_esco_concepts_for_aliases(self, aliases: list[str]) -> list[dict[str, Any]]:
         return json.loads(self.concepts_json)
+
+    async def get_skill_embeddings(self, skill_names: list[str], config_key: str) -> dict[str, list[float]]:
+        if self.vector_store is None:
+            raise RuntimeError("FrozenMatchingCatalog benötigt einen Skill-Vektorspeicher.")
+        return await self.vector_store.get_skill_embeddings(skill_names, config_key)
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        config_key: str,
+    ) -> None:
+        if self.vector_store is None:
+            raise RuntimeError("FrozenMatchingCatalog benötigt einen Skill-Vektorspeicher.")
+        await self.vector_store.store_skill_embeddings(skill_embeddings, config_key)
+
+    async def compare_skill_vectors(
+        self,
+        need_skill_names: list[str],
+        candidate_skill_names: list[str],
+    ) -> dict[tuple[str, str], float]:
+        if self.vector_store is None:
+            raise RuntimeError("FrozenMatchingCatalog benötigt einen Skill-Vektorspeicher.")
+        return await self.vector_store.compare_skill_vectors(need_skill_names, candidate_skill_names)
 
 
 class MatchingOrchestrator:
@@ -129,12 +153,14 @@ class MatchingOrchestrator:
         candidates = normalize_skill_entries(candidate_skills, required=False)
         has_skills = [skill.name for skill in candidates]
         has_skill_categories = [skill.category for skill in candidates]
+        similarity_cache: dict[tuple[str, str], float] = {}
 
         async def compare(skills: list[PreparedSkill]) -> SkillMatchingResult:
             return await self.skill_service.match(
                 [RequiredSkill(skill.name, skill.priority, skill.category) for skill in skills],
                 has_skills,
                 has_skill_categories=has_skill_categories,
+                similarity_cache=similarity_cache,
             )
 
         result = await compare(requirements)
@@ -277,7 +303,10 @@ class MatchingOrchestrator:
                 async def evaluate() -> dict[str, Any]:
                     nonlocal current_concepts
                     scorer = MatchingOrchestrator(SkillMatchingService(
-                        frozen, FrozenMatchingCatalog(json.dumps(plan.snapshot.model_snapshot["esco_snapshot"])),
+                        frozen, FrozenMatchingCatalog(
+                            json.dumps(plan.snapshot.model_snapshot["esco_snapshot"]),
+                            vector_store=self.skill_service.db_service,
+                        ),
                         similarity_cutoff=plan.snapshot.model_snapshot["cutoff"],
                     ))
                     assessment = await scorer.match_skills(

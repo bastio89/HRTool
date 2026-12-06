@@ -54,6 +54,7 @@ from services.candidate_persistence import create_candidate
 from services.db import Neo4jService
 from services.model_config import ModelConfigService
 from services.llm import LLMService
+from services.skill_embeddings import get_or_create_skill_embeddings
 from services.pdf import PDFService
 from services.prompt_service import PromptService
 from services.postgres_store import PostgresStore
@@ -346,24 +347,10 @@ async def validate_cv_import_actor(
 async def _build_skill_embeddings(
     skill_names: list[str],
     llm_service: LLMService,
+    db_service: Neo4jService,
 ) -> dict[str, list[float]]:
-    unique_names = sorted({name.strip() for name in skill_names if isinstance(name, str) and name.strip()})
-    if not unique_names:
-        return {}
-
-    vectors = await asyncio.gather(
-        *(
-            llm_service.create_embedding(
-                {
-                    "entity": "skill",
-                    "name": skill_name,
-                },
-                allow_fallback=False,
-            )
-            for skill_name in unique_names
-        )
-    )
-    return {name.lower(): vector for name, vector in zip(unique_names, vectors)}
+    frozen_llm, _ = await llm_service.freeze_matching("vector")
+    return await get_or_create_skill_embeddings(skill_names, frozen_llm, db_service)
 
 
 async def process_job_file(
@@ -482,7 +469,7 @@ async def process_cv_file(
             candidate_privacy_service=candidate_privacy_service,
             db_service=db_service,
             llm_service=llm_service,
-            build_skill_embeddings=lambda names: _build_skill_embeddings(names, llm_service),
+            build_skill_embeddings=lambda names: _build_skill_embeddings(names, llm_service, db_service),
             profile=profile,
             candidate_text=extracted_text,
             source="CV-Batch-Import",

@@ -67,6 +67,7 @@ from services.pdf import PDFService
 from services.postgres_store import PostgresStore
 from services.matching_orchestrator import MatchingOrchestrator, normalize_skill_entries
 from services.skill_matching import SkillMatchingService
+from services.skill_embeddings import get_or_create_skill_embeddings
 from services.skill_matching_test_cases import SkillMatchingTestCaseStore
 from services.candidate_text_renderer import render_candidate_fulltext
 from plugins.billing.service import BillingService
@@ -490,23 +491,8 @@ async def _extract_job_payload_from_request(request: Request) -> tuple[str | Non
 
 
 async def _build_skill_embeddings(skill_names: list[str]) -> dict[str, list[float]]:
-	unique_names = sorted({name.strip() for name in skill_names if isinstance(name, str) and name.strip()})
-	if not unique_names:
-		return {}
-
-	vectors = await asyncio.gather(
-		*(
-			llm_service.create_embedding(
-				{
-					"entity": "skill",
-					"name": skill_name,
-				},
-				allow_fallback=False,
-			)
-			for skill_name in unique_names
-		)
-	)
-	return {name.lower(): vector for name, vector in zip(unique_names, vectors)}
+	frozen_llm, _ = await llm_service.freeze_matching("vector")
+	return await get_or_create_skill_embeddings(skill_names, frozen_llm, db_service)
 
 
 @app.get("/health", response_model=HealthResponse)

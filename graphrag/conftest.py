@@ -44,7 +44,13 @@ def matching_cache_doubles(monkeypatch):
         monkeypatch.setattr(llm, "before_model_call", None, raising=False)
 
         async def freeze(method, *, connection=None):
-            return copy(llm), {
+            frozen = copy(llm)
+
+            async def get_embedding_cache_key():
+                return "test-embedding-config"
+
+            monkeypatch.setattr(frozen, "get_embedding_cache_key", get_embedding_cache_key, raising=False)
+            return frozen, {
                 "provider": "ollama", "base_url": "http://test",
                 "model": llm.embedding_model if method == "vector" else llm.chat_model, "dimensions": 2,
             }

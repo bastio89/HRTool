@@ -16,7 +16,7 @@ from models import (
 from pydantic import ValidationError
 from plugins.billing.service import BillingService
 from services.postgres_store import PostgresStore
-from services.skill_matching import SkillMatchingService
+from services.skill_matching import SkillMatchingService, cosine_similarity
 
 
 def test_method_specific_results_preserve_zero_null_and_identifier_aliases() -> None:
@@ -75,6 +75,7 @@ def test_pending_has_no_result_score_and_completion_preserves_existing_success_s
 
 class _FakeCatalog:
     def __init__(self) -> None:
+        self.embeddings: dict[str, list[float]] = {}
         self.postgres_store = AsyncMock(spec=PostgresStore)
         self.postgres_store.matching_ids_for.side_effect = lambda _table, values: {
             value: index + 1 for index, value in enumerate(values)
@@ -106,6 +107,29 @@ class _FakeCatalog:
                 "description": "Use the Python programming language.",
             }
         ]
+
+    async def get_skill_embeddings(self, names: list[str], _config_key: str) -> dict[str, list[float]]:
+        return {name: self.embeddings[name] for name in names if name in self.embeddings}
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        _config_key: str,
+    ) -> None:
+        self.embeddings.update(skill_embeddings)
+
+    async def compare_skill_vectors(
+        self,
+        need_names: list[str],
+        candidate_names: list[str],
+    ) -> dict[tuple[str, str], float]:
+        return {
+            (need.lower(), candidate.lower()): cosine_similarity(
+                self.embeddings[need.lower()], self.embeddings[candidate.lower()],
+            )
+            for need in need_names
+            for candidate in candidate_names
+        }
 
 
 class _FakeEmbedding:

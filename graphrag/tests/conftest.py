@@ -12,6 +12,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
 from services.postgres_store import PostgresStore
+from services.skill_matching import cosine_similarity
 
 os.environ.setdefault("NEO4J_URI", "bolt://localhost:7687")
 os.environ.setdefault("NEO4J_USER", "neo4j")
@@ -24,6 +25,26 @@ async def app_module(monkeypatch):
     import main
 
     module = importlib.reload(main)
+    skill_embeddings: dict[str, list[float]] = {}
+
+    async def get_skill_embeddings(names, _config_key):
+        return {name: skill_embeddings[name] for name in names if name in skill_embeddings}
+
+    async def store_skill_embeddings(values, _config_key):
+        skill_embeddings.update(values)
+
+    async def compare_skill_vectors(need_names, candidate_names):
+        return {
+            (need.lower(), candidate.lower()): cosine_similarity(
+                skill_embeddings[need.lower()], skill_embeddings[candidate.lower()],
+            )
+            for need in need_names
+            for candidate in candidate_names
+        }
+
+    monkeypatch.setattr(module.db_service, "get_skill_embeddings", get_skill_embeddings)
+    monkeypatch.setattr(module.db_service, "store_skill_embeddings", store_skill_embeddings)
+    monkeypatch.setattr(module.db_service, "compare_skill_vectors", compare_skill_vectors)
     yield module
 
 

@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import fsum, isfinite, sqrt
 from typing import Any, Literal, Protocol
 
 from services.esco_catalog import build_alias_index, normalize_alias, resolve_alias
+from services.skill_embeddings import get_or_create_skill_embeddings
 
 
 class EmbeddingProvider(Protocol):
@@ -20,6 +20,20 @@ class EmbeddingProvider(Protocol):
 
 class EscoCatalog(Protocol):
     async def get_esco_concepts_for_aliases(self, aliases: list[str]) -> list[dict[str, Any]]: ...
+
+    async def get_skill_embeddings(self, skill_names: list[str], config_key: str) -> dict[str, list[float]]: ...
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        config_key: str,
+    ) -> None: ...
+
+    async def compare_skill_vectors(
+        self,
+        need_skill_names: list[str],
+        candidate_skill_names: list[str],
+    ) -> dict[tuple[str, str], float]: ...
 
 
 @dataclass(frozen=True)
@@ -125,7 +139,6 @@ class SkillMatchingService:
         }
 
         resolved: list[ResolvedSkill] = []
-        embedding_keys: dict[tuple[str, str], ResolvedSkill] = {}
         for name, normalized_name in zip(cleaned_names, normalized_names):
             resolution = resolve_alias(name, alias_index)
             concept = concepts_by_uri.get(resolution.uri) if resolution.uri else None
@@ -142,36 +155,19 @@ class SkillMatchingService:
                 candidates=resolution.candidates,
             )
             resolved.append(profile)
-            key = ("uri", profile.esco_uri) if profile.esco_uri else ("label", profile.normalized_name)
-            embedding_keys.setdefault(key, profile)
-
-        keys = list(embedding_keys)
-        profiles = list(embedding_keys.values())
-        vectors = await asyncio.gather(
-            *(
-                self.llm_service.create_embedding(
-                    {
-                        "entity": "skill",
-                        "name": profile.preferred_label or profile.name,
-                        "description": profile.description or "",
-                    },
-                    allow_fallback=False,
-                )
-                for profile in profiles
-            )
+        embedding_provider = self.llm_service
+        freeze_matching = getattr(embedding_provider, "freeze_matching", None)
+        if callable(freeze_matching) and not getattr(embedding_provider, "_matching_frozen", False):
+            embedding_provider, _ = await freeze_matching("vector")
+        embeddings = await get_or_create_skill_embeddings(
+            cleaned_names,
+            embedding_provider,
+            self.db_service,
         )
-        embeddings = {
-            key: tuple(self._validated_embedding(vector))
-            for key, vector in zip(keys, vectors)
-        }
         return [
             replace(
                 profile,
-                embedding=embeddings[
-                    ("uri", profile.esco_uri)
-                    if profile.esco_uri
-                    else ("label", profile.normalized_name)
-                ],
+                embedding=tuple(embeddings[profile.name.lower()]),
             )
             for profile in resolved
         ]
@@ -182,6 +178,7 @@ class SkillMatchingService:
         has_skills: Sequence[str],
         *,
         has_skill_categories: Sequence[str | None] | None = None,
+        similarity_cache: dict[tuple[str, str], float] | None = None,
     ) -> SkillMatchingResult:
         if not need_skills:
             raise ValueError("Mindestens ein Bedarfsskill ist erforderlich.")
@@ -215,6 +212,21 @@ class SkillMatchingService:
         candidates = unique_candidates
         candidate_categories = unique_candidate_categories
 
+        if similarity_cache is None:
+            similarity_cache = {}
+        missing_need_names = list(dict.fromkeys(
+            need.name for need in needs
+            if any((need.name.lower(), candidate.name.lower()) not in similarity_cache for candidate in candidates)
+        ))
+        missing_candidate_names = list(dict.fromkeys(
+            candidate.name for candidate in candidates
+            if any((need.name.lower(), candidate.name.lower()) not in similarity_cache for need in needs)
+        ))
+        if missing_need_names and missing_candidate_names:
+            similarity_cache.update(
+                await self.db_service.compare_skill_vectors(missing_need_names, missing_candidate_names)
+            )
+
         matches: list[SkillMatchDetail] = []
         matrix: list[SkillMatchMatrixCell] = []
         similarity_rows: list[list[SkillSimilarity]] = []
@@ -227,7 +239,21 @@ class SkillMatchingService:
             row_category_compatibility: list[bool] = []
             row_assignment_weights: list[float | None] = []
             for candidate in candidates:
-                similarity = compare_skills(need, candidate)
+                canonical_match = need.esco_uri is not None and need.esco_uri == candidate.esco_uri
+                identical_name = need.normalized_name == candidate.normalized_name
+                score = (
+                    1.0
+                    if canonical_match or identical_name
+                    else similarity_cache.get((need.name.lower(), candidate.name.lower()))
+                )
+                if score is None:
+                    raise RuntimeError(
+                        f"Neo4j lieferte keinen Skill-Vergleich für {need.name!r} und {candidate.name!r}."
+                    )
+                similarity = SkillSimilarity(
+                    value=score,
+                    match_type="canonical" if canonical_match else "semantic",
+                )
                 category_matches = (
                     requirement.category is None
                     or candidate_categories[len(row_similarities)] is None
@@ -413,14 +439,6 @@ class SkillMatchingService:
             matches=tuple(matches),
             matrix=tuple(matrix),
         )
-
-    @staticmethod
-    def _validated_embedding(vector: Sequence[float]) -> list[float]:
-        values = [float(value) for value in vector]
-        if not values or any(not isfinite(value) for value in values):
-            raise ValueError("Embedding muss mindestens einen endlichen Zahlenwert enthalten.")
-        return values
-
 
 def _maximum_weight_assignment(weights: Sequence[Sequence[float | None]]) -> list[int | None]:
     row_count = len(weights)

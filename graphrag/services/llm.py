@@ -268,6 +268,17 @@ class LLMService:
             return await self.model_config_service.get_embedding_model()
         return self._static_embedding_config
 
+    async def get_embedding_cache_key(self) -> str:
+        runtime = await self._resolve_embedding_config()
+        configuration = {
+            "provider": self._normalize_provider(runtime.provider),
+            "base_url": runtime.base_url.rstrip("/"),
+            "model": runtime.model,
+            "dimensions": self.embedding_dimensions,
+        }
+        encoded = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
     async def _resolve_prompt(self, key: str) -> str:
         if self.prompt_service is None:
             raise RuntimeError(

@@ -47,6 +47,14 @@ describe('durable matching client', () => {
     expect(fetch.mock.calls.filter(([, options]) => options.method === 'POST')).toHaveLength(1)
   })
 
+  it('accepts the wrapped completed result returned by matching status polling', async () => {
+    const result = { id: 198, results: { method: 'vector', matrix: [{ jobId: '9', candidateId: '4', score: 75 }] } }
+    fetch.mockResolvedValue(response({ runId, stage: 'completed', resultPayload: result }))
+
+    await expect(resolveMatchingResult({ ...pending, stage: 'matching' })).resolves.toEqual(result)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it('preserves ordinary 200 results without polling', async () => {
     const result = { method: 'ai', results: [{ score: 80, matchedAt: '2025-01-01' }] }
     fetch.mockResolvedValue(response(result))

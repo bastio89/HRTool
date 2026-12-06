@@ -92,6 +92,98 @@ class Neo4jService:
             rows = await result.data()
         return [dict(row) for row in rows]
 
+    async def get_skill_embeddings(
+        self,
+        skill_names: list[str],
+        config_key: str,
+    ) -> dict[str, list[float]]:
+        if not skill_names:
+            return {}
+        query = """
+        UNWIND $skill_names AS skill_name
+        MATCH (s:Skill {name: toLower(skill_name)})
+        WHERE s.embedding IS NOT NULL AND s.embeddingConfigKey = $config_key
+        RETURN toLower(skill_name) AS name, s.embedding AS embedding
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, skill_names=skill_names, config_key=config_key)
+            rows = await result.data()
+        return {
+            str(row["name"]): [float(value) for value in row["embedding"]]
+            for row in rows
+            if row.get("embedding") is not None
+        }
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        config_key: str,
+    ) -> None:
+        if not skill_embeddings:
+            return
+        rows = [
+            {"name": name, "embedding": embedding}
+            for name, embedding in skill_embeddings.items()
+        ]
+        query = """
+        UNWIND $rows AS row
+        MERGE (s:Skill {name: toLower(row.name)})
+        SET s.embedding = row.embedding,
+            s.embeddingConfigKey = $config_key
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, rows=rows, config_key=config_key)
+            await result.consume()
+
+    async def compare_skill_vectors(
+        self,
+        need_skill_names: list[str],
+        candidate_skill_names: list[str],
+    ) -> dict[tuple[str, str], float]:
+        if not need_skill_names or not candidate_skill_names:
+            return {}
+        query = """
+        UNWIND $need_skill_names AS need_name
+        UNWIND $candidate_skill_names AS candidate_name
+        MATCH (need:Skill {name: toLower(need_name)})
+        MATCH (candidate:Skill {name: toLower(candidate_name)})
+        WHERE need.embedding IS NOT NULL AND candidate.embedding IS NOT NULL
+          AND size(need.embedding) = size(candidate.embedding)
+        WITH need_name, candidate_name,
+             need.embedding AS left_vector,
+             candidate.embedding AS right_vector
+        WITH need_name, candidate_name,
+             reduce(dot = 0.0, index IN range(0, size(left_vector) - 1) |
+                 dot + left_vector[index] * right_vector[index]
+             ) AS dot_product,
+             sqrt(reduce(norm = 0.0, value IN left_vector | norm + value * value)) AS left_norm,
+             sqrt(reduce(norm = 0.0, value IN right_vector | norm + value * value)) AS right_norm
+        WITH need_name, candidate_name,
+             CASE
+                 WHEN left_norm = 0.0 OR right_norm = 0.0 THEN 0.0
+                 ELSE dot_product / (left_norm * right_norm)
+             END AS cosine
+        RETURN toLower(need_name) AS need_name,
+               toLower(candidate_name) AS candidate_name,
+               CASE
+                   WHEN cosine < 0.0 THEN 0.0
+                   WHEN cosine > 1.0 THEN 1.0
+                   ELSE cosine
+               END AS similarity
+        """
+        async with self.driver.session() as session:
+            result = await session.run(
+                query,
+                need_skill_names=need_skill_names,
+                candidate_skill_names=candidate_skill_names,
+            )
+            rows = await result.data()
+        return {
+            (str(row["need_name"]), str(row["candidate_name"])): float(row["similarity"])
+            for row in rows
+            if row.get("similarity") is not None
+        }
+
     async def delete_candidate(
         self,
         candidate_id: str | None = None,

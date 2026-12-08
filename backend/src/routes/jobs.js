@@ -1,10 +1,13 @@
 const { sourceUrlFromText } = require('../jobSourceUrl');
+const { Blob } = require('node:buffer');
 const express = require('express');
 const fs = require('fs');
 const os = require('os');
 const multer = require('multer');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
 const db = require('../database');
 const { logAudit } = require('./audit');
 const { logAiCall } = require('../aiLogger');
@@ -13,7 +16,8 @@ const { promptGuard } = require('../middleware/promptSanitizer');
 const { getAiConfig, stripReasoningTags, resolveAiProvider, buildAiRequest, extractAiText, pingAiService } = require('../aiConfig');
 const { tmpDir, extractText } = require('../utils/documentText');
 const { graphRagAuthHeaders } = require('../graphragAuth');
-const { DuplicateError, assertNoJobDuplicate, findJobDuplicate, sendIdentityError, translateUniqueViolation } = require('../identity');
+const { DuplicateError, assertNoJobDuplicate, findJobDuplicateAsync, sendIdentityError, translateUniqueViolation, translateJobUniqueViolationAsync } = require('../identity');
+const { enqueueMatchingImport } = require('../matchingImports');
 const { deleteJobFromGraphRag } = require('../utils/graphRagJob');
 const { forwardJobsChPluginRequest } = require('./plugins');
 
@@ -129,12 +133,26 @@ function buildGraphRagJobText(job) {
   return sections.filter(Boolean).join('\n').trim();
 }
 
-function buildGraphRagJobProfile(job) {
+function buildGraphRagJobProfile(job, profile = {}) {
+  const structuredSkills = new Map((Array.isArray(profile.required_skills) ? profile.required_skills : [])
+    .filter(skill => skill && typeof skill === 'object')
+    .map(skill => [String(skill.name || '').trim().toLowerCase(), skill]));
   return {
+    ...profile,
     title: String(job.title || '').trim(),
     company: job.company || null,
+    recruiter_company: job.recruiter_company || null,
+    employer_company: job.employer_company || null,
     location: job.location || null,
     employment_type: job.type || null,
+    about_us: job.about_us || null,
+    description: job.description || null,
+    requirements: job.requirements || null,
+    benefits: job.benefits || null,
+    required_skills: String(job.skills || '').split(',').map(name => name.trim()).filter(Boolean).map(name => ({
+      category: 'HardSkill', priority: 'Mandatory',
+      ...structuredSkills.get(name.toLowerCase()), name,
+    })),
   };
 }
 
@@ -157,52 +175,179 @@ function serializeJobSkills(skills) {
   return '';
 }
 
-// Eine Stelle gibt es genau einmal (gleiche URL oder gleicher Titel bei
-// gleicher Firma und gleichem Ort, siehe src/identity.js). Ein Treffer wirft
-// DuplicateError statt still den bestehenden Datensatz zurueckzugeben.
-// enrichExisting: Ein erneuter Import ergaenzt bei der vorhandenen Stelle
-// leere Felder (Quelle, Skills), legt aber keinen zweiten Datensatz an.
-function persistLocalJob(job, { enrichExisting = false } = {}) {
-  const hit = findJobDuplicate(db, job);
-  if (hit) {
-    if (enrichExisting) {
-      const existing = db.prepare('SELECT * FROM jobs WHERE id = ?').get(hit.existing.id) || hit.existing;
-      if (job.source && !existing.source) db.prepare('UPDATE jobs SET source = ? WHERE id = ?').run(job.source, existing.id);
-      if (job.skills && !String(existing.skills || '').trim()) db.prepare('UPDATE jobs SET skills = ? WHERE id = ?').run(job.skills, existing.id);
+function fastParserJobProfile(profile) {
+  if (!profile || typeof profile !== 'object') return null;
+  const title = String(profile.job_title || '').trim();
+  const company = String(profile.company_name || '').trim();
+  return title || company ? { title, company } : null;
+}
+
+function fastParserJobSkills(profile) {
+  const categories = {
+    soft_skills: 'SoftSkill',
+    it_skills: 'HardSkill',
+    method_skills: 'HardSkill',
+    tool_skills: 'HardSkill',
+    language_skills: 'HardSkill',
+  };
+  const skills = [];
+  const seen = new Set();
+  for (const [field, category] of Object.entries(categories)) {
+    const values = profile?.required_skills?.[field];
+    if (!Array.isArray(values)) continue;
+    for (const value of values) {
+      const name = typeof value === 'string' ? value.trim() : '';
+      const key = name.toLocaleLowerCase();
+      if (!name || seen.has(key)) continue;
+      seen.add(key);
+      skills.push({ name, category, priority: 'Mandatory' });
     }
-    throw new DuplicateError('job', hit.reason, hit.existing);
   }
+  return skills;
+}
 
-  let result;
+function isCredibleJobTitle(value, company) {
+  const title = String(value || '').replace(/\s+/g, ' ').trim();
+  if (title.length < 3 || title.length > 120 || title.split(' ').length > 12 || !/\p{L}/u.test(title)) return false;
+  if (/^(unknown job|unknown|job|job description|stellenanzeige|stellenbeschreibung|stellenangebot|unbekannte stelle|stelle)$/i.test(title)) return false;
+  if (company && title.toLocaleLowerCase() === String(company).trim().toLocaleLowerCase()) return false;
+  return !/\b(?:mit sitz in|ist ein(?:e|en)?|sind ein(?:e)?|wir sind|wir suchen|suchen wir|bietet|with headquarters in|located in|headquartered in|we are|we're looking for|is a|are a)\b/i.test(title);
+}
+
+function explicitJobTitleFromText(text, company) {
+  const patterns = [
+    /\b(?:suchen\s+wir|wir\s+suchen)\b[\s\S]{0,180}?\bals\s+([^\n.!?;]{3,120})/iu,
+    /\b(?:we(?:'re| are)\s+looking\s+for|looking\s+for)\s+(?:an?\s+)?([^\n.!?;]{3,120})/iu,
+  ];
+  for (const pattern of patterns) {
+    const match = String(text || '').match(pattern);
+    const title = match?.[1]?.replace(/\s+/g, ' ').trim();
+    if (isCredibleJobTitle(title, company)) return title;
+  }
+  return '';
+}
+
+function validateImportedJob(profile, rawText) {
+  const issues = [];
+  if (!isCredibleJobTitle(profile.title, profile.company)) {
+    issues.push('Kein plausibler Stellentitel erkannt.');
+  }
+  if (!String(rawText || '').trim() || ![profile.description, profile.requirements, profile.about_us]
+    .some(value => String(value || '').trim())) {
+    issues.push('Kein verwertbarer Beschreibungstext erkannt.');
+  }
+  if (!serializeJobSkills(profile.required_skills)) {
+    issues.push('Keine erforderlichen Skills erkannt; das Skill-Matching kann nicht gestartet werden.');
+  }
+  return issues;
+}
+
+async function parseJobPdfWithFastParser(req, file) {
+  const baseUrl = process.env.GRAPHRAG_BASE_URL?.trim() || 'http://graphrag:8000';
+  const form = new FormData();
+  const pdf = await fs.promises.readFile(file.path);
+  form.append('file', new Blob([pdf], { type: 'application/pdf' }), file.originalname);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 180000);
   try {
-    result = db.prepare(`
-    INSERT INTO jobs (graph_job_id, company, title, about_us, description, requirements, skills, benefits, location, type, status, url, source)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    job.graph_job_id || null,
-    job.company || null,
-    job.title,
-    job.about_us || null,
-    job.description || null,
-    job.requirements || null,
-    job.skills || null,
-    job.benefits || null,
-    job.location || null,
-    job.type || 'Vollzeit',
-    job.status || 'Offen',
-    job.url || null,
-    job.source || null,
-  );
-  } catch (error) {
-    throw translateUniqueViolation(db, error, 'job', job);
+    let response;
+    try {
+      response = await fetch(`${baseUrl.replace(/\/+$/, '')}/api/v1/parse/job`, {
+        method: 'POST',
+        headers: graphRagAuthHeaders(req),
+        body: form,
+        signal: controller.signal,
+      });
+    } catch (error) {
+      error.statusCode = 503;
+      throw error;
+    }
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      const error = new Error(`Fast-PDF-Parser HTTP ${response.status}: ${payload.detail || 'Unbekannter Fehler'}`);
+      error.statusCode = response.status === 503 ? 503 : response.status === 413 ? 413 : 502;
+      throw error;
+    }
+    if (!payload.profile || typeof payload.profile !== 'object' || typeof payload.raw_text !== 'string') {
+      const error = new Error('Fast-PDF-Parser lieferte kein vollständiges Profil und keinen Rohtext.');
+      error.statusCode = 502;
+      throw error;
+    }
+    return payload;
+  } finally {
+    clearTimeout(timeoutId);
   }
+}
 
-  return db.prepare('SELECT * FROM jobs WHERE id = ?').get(result.lastInsertRowid);
+async function persistLocalJob(job, { req, profile = {}, rawText, refreshExisting = false } = {}) {
+  const value = (key, profileKey = key) => job[key] !== undefined ? job[key] : profile[profileKey];
+  const identity = {
+    title: value('title'), company: value('company'), location: value('location'), url: job.url,
+  };
+  try {
+    return await db.transactionAsync(async (tx) => {
+      const hit = await findJobDuplicateAsync(tx, identity);
+      if (hit && !refreshExisting) throw new DuplicateError('job', hit.reason, hit.existing);
+      const existing = hit ? await tx.prepare('SELECT * FROM jobs WHERE id = ? FOR UPDATE').get(hit.existing.id) : null;
+      if (hit && !existing) throw new Error('Die vorhandene Stelle wurde waehrend des Imports geloescht');
+      const values = {
+        company: value('company') || null,
+        title: identity.title,
+        about_us: value('about_us') || null,
+        description: value('description') || null,
+        requirements: value('requirements') || null,
+        skills: serializeJobSkills(value('skills', 'required_skills')) || null,
+        benefits: value('benefits') || null,
+        location: value('location') || null,
+        type: value('type', 'employment_type') || 'Vollzeit',
+        url: job.url || existing?.url || null,
+        source: job.source || null,
+        salary: job.salary !== undefined ? String(job.salary || '').trim() || null : existing?.salary || null,
+        recruiter_company: value('recruiter_company') || null,
+        employer_company: value('employer_company') || null,
+      };
+      values.raw_text = String(rawText ?? buildGraphRagJobText(values)).trim();
+      const matchingProfile = buildGraphRagJobProfile(values, profile);
+      values.parsed_profile_json = JSON.stringify(matchingProfile);
+      const changed = !existing || Object.entries(values).filter(([key]) => key !== 'source').some(([key, next]) => key === 'parsed_profile_json'
+        ? !isDeepStrictEqual(existing[key] ? JSON.parse(existing[key]) : null, matchingProfile)
+        : existing[key] !== next);
+      if (!changed) return {
+        ...existing, duplicate: true, changed: false, matchingRunId: null,
+        matchingStatus: 'not_required', preparationStatus: 'not_requested',
+      };
+      let id = existing?.id;
+      if (existing) {
+        await tx.prepare(`UPDATE jobs SET ${Object.keys(values).map(key => `${key} = ?`).join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = ?`)
+          .run(...Object.values(values), id);
+      } else {
+        const inserted = { graph_job_id: job.graph_job_id || null, ...values, status: job.status || 'Offen' };
+        id = (await tx.prepare(`INSERT INTO jobs (${Object.keys(inserted).join(', ')}) VALUES (${Object.keys(inserted).map(() => '?').join(', ')})`)
+          .run(...Object.values(inserted))).lastInsertRowid;
+      }
+      const matching = await enqueueMatchingImport(tx, {
+        entityType: 'job', entityId: id, req, source: profile && Object.keys(profile).length ? 'Job-Profil-Import' : 'Job-Import',
+        eventKey: existing ? `job:${id}:${randomUUID()}` : undefined,
+      });
+      return {
+        ...await tx.prepare('SELECT * FROM jobs WHERE id = ?').get(id),
+        ...matching, duplicate: Boolean(existing), changed: true,
+      };
+    });
+  } catch (error) {
+    if (error?.code === '23505') {
+      throw await db.transactionAsync(tx => translateJobUniqueViolationAsync(tx, error, identity));
+    }
+    throw error;
+  }
 }
 
 // jobId: UUID der Stelle aus PostgreSQL. GraphRAG legt den Neo4j-Knoten
 // dann unter genau dieser ID an, damit beide Datenbanken dieselbe ID kennen.
-async function ingestIntoGraphRag(req, rawText, persist = true, profile = null, jobId = null) {
+async function ingestIntoGraphRag(
+  req, rawText, persist = true, profile = null, jobId = null, parseRawTextWithProfile = false,
+) {
   const baseUrl = process.env.GRAPHRAG_BASE_URL?.trim() || 'http://graphrag:8000';
   if (!baseUrl) return null;
 
@@ -215,7 +360,9 @@ async function ingestIntoGraphRag(req, rawText, persist = true, profile = null, 
     const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/ingest/job?persist=${encodeURIComponent(persistValue)}${jobIdParam}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...graphRagAuthHeaders(req) },
-      body: JSON.stringify(profile ? { profile } : { raw_text: rawText }),
+      body: JSON.stringify(profile
+        ? (parseRawTextWithProfile ? { raw_text: rawText, profile } : { profile })
+        : { raw_text: rawText }),
       signal: controller.signal,
     });
     const payload = await response.json().catch(() => ({}));
@@ -284,8 +431,9 @@ router.get('/', (req, res) => {
     ];
     const searchTerms = String(search || '').trim().split(/[\s,]+/).filter(Boolean);
     for (const term of searchTerms) {
-      conditions.push(`(${searchableFields.map((field) => `LOWER(COALESCE(${field}, '')) LIKE ?`).join(' OR ')})`);
-      params.push(...searchableFields.map(() => `%${term.toLowerCase()}%`));
+      const termFields = [...searchableFields, 'CAST(j.id AS TEXT)'];
+      conditions.push(`(${termFields.map((field) => `LOWER(COALESCE(${field}, '')) LIKE ?`).join(' OR ')})`);
+      params.push(...termFields.map(() => `%${term.toLowerCase()}%`));
     }
     // Fachbereich sieht nur die ihm zugewiesenen Stellen.
     if (req.user?.role === 'fachbereich') {
@@ -373,34 +521,48 @@ router.get('/:id', (req, res) => {
  *           schema: { $ref: '#/components/schemas/Job' }
  *     responses:
  *       201: { description: Erstellte Stelle }
+ *       200: { description: Aktualisierter oder unveraenderter Profil-Reimport. Neue Datenversionen enthalten matchingRunId und matchingStatus; unveraenderte Importe melden not_required. }
+ *       409: { description: Bereits vorhandene Stelle beim manuellen Anlegen ohne Importprofil }
  */
-router.post('/', (req, res) => {
+router.post('/', async (req, res) => {
   try {
     const { title, company, description, requirements, skills, location, type, status, about_us, benefits, source, graphRagProfile } = req.body;
     if (!title?.trim()) return res.status(400).json({ error: 'Titel ist erforderlich' });
+    if (graphRagProfile !== undefined && (!graphRagProfile || typeof graphRagProfile !== 'object' || Array.isArray(graphRagProfile))) {
+      return res.status(400).json({ error: 'graphRagProfile muss ein Job-Profil sein' });
+    }
     // Ohne URL: Link aus "Quelle: ..." im Text (z. B. jobs.ch-PDF), damit die
     // Stelle eindeutig ist und in die CRM-Rueckgabe kann.
-    const url = String(req.body.url || '').trim() || sourceUrlFromText(description, requirements, about_us, benefits);
+    const url = String(req.body.url || '').trim()
+      || sourceUrlFromText(description, requirements, about_us, benefits, graphRagProfile?.description, req.body.raw_text);
 
-    const job = persistLocalJob({ title, company, about_us, description, requirements, skills, benefits, location, type, status, url, source });
-    // Lohn laut Stellenbeschreibung (optional, z. B. fuer die CRM-Rueckgabe).
-    if (String(req.body.salary || '').trim()) {
-      db.prepare('UPDATE jobs SET salary = ? WHERE id = ?').run(String(req.body.salary).trim(), job.id);
-    }
-    logAudit(req, 'erstellt', 'Job', job.id, job.title);
-
-    ingestIntoGraphRag(req, buildGraphRagJobText(job), 'neo4j', graphRagProfile, job.uuid).catch((graphRagErr) => {
-      console.warn('GraphRAG job ingestion failed:', graphRagErr.message);
-      return { error: graphRagErr.message };
-    }).then((graphRag) => {
-      if (graphRag?.id) {
-        db.prepare('UPDATE jobs SET graph_job_id = ? WHERE id = ?').run(graphRag.id, job.id);
+    const job = await persistLocalJob({
+      title, company, about_us, description, requirements, skills, benefits, location, type, status, url, source,
+      salary: req.body.salary,
+    }, {
+      req, profile: graphRagProfile || {}, rawText: req.body.raw_text ?? graphRagProfile?.description,
+      refreshExisting: Boolean(graphRagProfile),
+    });
+    let graphRag = null;
+    if (job.changed) {
+      logAudit(req, job.duplicate ? 'aktualisiert' : 'erstellt', 'Job', job.id, job.title);
+      try {
+        graphRag = await ingestIntoGraphRag(
+          req, buildGraphRagJobText(job), 'neo4j', graphRagProfile ? JSON.parse(job.parsed_profile_json) : null, job.uuid,
+        );
+        if (graphRag?.id) db.prepare('UPDATE jobs SET graph_job_id = ? WHERE id = ?').run(graphRag.id, job.id);
+      } catch (graphRagErr) {
+        console.warn('GraphRAG job ingestion failed:', graphRagErr.message);
+        graphRag = { error: graphRagErr.message, preparationStatus: 'required', preparationError: 'graph_preparation_failed' };
       }
-      const savedJob = db.prepare('SELECT * FROM jobs WHERE id = ?').get(job.id);
-      res.status(201).json({
-        ...savedJob,
-        graphRag,
-      });
+    }
+    res.status(job.duplicate ? 200 : 201).json({
+      ...job,
+      ...db.prepare('SELECT * FROM jobs WHERE id = ?').get(job.id),
+      preparationStatus: graphRag?.preparationStatus || job.preparationStatus,
+      preparationError: graphRag?.preparationError,
+      preparedRevision: graphRag?.preparedRevision,
+      graphRag,
     });
   } catch (err) {
     if (sendIdentityError(res, err)) return;
@@ -438,7 +600,7 @@ router.post('/parse-description', descriptionUpload.single('file'), async (req, 
 
   try {
     const text = await extractText(req.file.path, req.file.mimetype);
-    const trimmedText = String(text || '').trim();
+    let trimmedText = String(text || '').trim();
 
     if (!trimmedText) {
       return res.status(400).json({ error: 'Aus der Datei konnte kein Text extrahiert werden' });
@@ -470,63 +632,98 @@ router.post('/parse-description', descriptionUpload.single('file'), async (req, 
   // GraphRAG laesst hier ein Sprachmodell auf den Stellentext los. Der Aufruf
   // gehoert deshalb ins KI-Protokoll (Art. 12 EU AI Act), genauso wie der
   // Generator weiter unten.
+  const isPdf = req.file.mimetype === 'application/pdf' || path.extname(req.file.originalname).toLowerCase() === '.pdf';
+  const fastParse = isPdf ? await parseJobPdfWithFastParser(req, req.file) : null;
+  const fastText = String(fastParse?.raw_text || '').trim();
+  if (fastText.length > trimmedText.length) trimmedText = fastText;
+  const fastProfile = fastParserJobProfile(fastParse?.profile);
+  const fastSkills = fastParserJobSkills(fastParse?.profile);
   const aiStartedAt = Date.now();
   // Erst nur auslesen; gespeichert wird nach der Dublettenpruefung, der
   // Neo4j-Knoten entsteht danach mit der UUID der Stelle.
   let graphRag = await ingestIntoGraphRag(req, trimmedText, false);
-    const profile = graphRag?.profile || {};
-    const extractedSkills = serializeJobSkills(profile.required_skills);
+  const modelProfile = graphRag?.profile || {};
+  const company = modelProfile.company || modelProfile.company_name || fastProfile?.company || '';
+  const filenameTitle = path.basename(req.file.originalname, path.extname(req.file.originalname)).replace(/[-_]+/g, ' ').trim();
+  const resolvedTitle = [explicitJobTitleFromText(trimmedText, company), modelProfile.title, fastProfile?.title, filenameTitle]
+    .find(title => isCredibleJobTitle(title, company)) || '';
+  const modelSkills = Array.isArray(modelProfile.required_skills) ? modelProfile.required_skills : [];
+  const requiredSkills = serializeJobSkills(modelSkills) ? modelSkills : fastSkills;
+  const sections = splitJobTextSections(trimmedText);
+  const profile = {
+    ...modelProfile,
+    title: resolvedTitle,
+    company: company || null,
+    location: modelProfile.location || null,
+    about_us: modelProfile.about_us || sections.about_us || '',
+    description: modelProfile.description || sections.description || trimmedText,
+    requirements: modelProfile.requirements || sections.requirements || '',
+    benefits: modelProfile.benefits || sections.benefits || '',
+    required_skills: requiredSkills,
+  };
+  const extractedSkills = serializeJobSkills(requiredSkills);
+  const qualityIssues = validateImportedJob(profile, trimmedText);
 
-    logAiCall({
-      userId: req.user?.id,
-      feature: 'job-import',
-      model: getAiConfig().model,
-      prompt: trimmedText,
-      response: graphRag,
-      parsedResult: profile,
-      skills: extractedSkills,
-      durationMs: Date.now() - aiStartedAt,
-      success: true,
+  logAiCall({
+    userId: req.user?.id,
+    feature: 'job-import',
+    model: getAiConfig().model,
+    prompt: trimmedText,
+    response: graphRag,
+    parsedResult: profile,
+    skills: extractedSkills,
+    durationMs: Date.now() - aiStartedAt,
+    success: qualityIssues.length === 0,
+    errorMessage: qualityIssues.length ? qualityIssues.join(' ') : null,
+  });
+
+  if (persist && qualityIssues.length) {
+    return res.status(422).json({
+      error: 'Import-Qualitätsprüfung fehlgeschlagen',
+      detail: qualityIssues.join(' '),
+      importSteps: {
+        aiParsed: { ok: false },
+        graphRagSaved: { ok: false },
+        dbSaved: { ok: false },
+      },
     });
-    const filenameTitle = path.basename(req.file.originalname, path.extname(req.file.originalname)).replace(/[-_]+/g, ' ').trim() || req.file.originalname;
-    const resolvedTitle = profile.title && String(profile.title).trim() && String(profile.title).trim() !== 'Unknown Job'
-      ? String(profile.title).trim()
-      : filenameTitle;
-    const parsedJob = persist
-      ? persistLocalJob({
-        graph_job_id: null,
-        title: resolvedTitle,
-        company: profile.company || profile.company_name || '',
-        source: 'Job-LLM-Import',
-        about_us: profile.about_us || '',
-        description: profile.description || '',
-        requirements: profile.requirements || '',
-        skills: extractedSkills,
-        benefits: profile.benefits || '',
-        location: profile.location || null,
-        type: profile.employment_type || 'Vollzeit',
-        status: 'Offen',
-        url: null,
-      }, { enrichExisting: true })
-      : null;
+  }
 
-    if (parsedJob) {
+  const parsedJob = persist
+    ? await persistLocalJob({
+      graph_job_id: null,
+      title: resolvedTitle,
+      company,
+      source: 'Job-LLM-Import',
+      about_us: profile.about_us,
+      description: profile.description,
+      requirements: profile.requirements,
+      skills: extractedSkills,
+      benefits: profile.benefits,
+      location: profile.location,
+      type: profile.employment_type || 'Vollzeit',
+      status: 'Offen',
+      url: sourceUrlFromText(trimmedText),
+    }, { req, profile, rawText: trimmedText, refreshExisting: true })
+    : null;
+
+    if (parsedJob?.changed) {
       try {
-        const stored = await ingestIntoGraphRag(req, null, 'neo4j', graphRag?.profile || null, parsedJob.uuid);
-        graphRag = { ...graphRag, ...stored, profile: graphRag?.profile };
+        const stored = await ingestIntoGraphRag(req, null, 'neo4j', JSON.parse(parsedJob.parsed_profile_json), parsedJob.uuid);
+        graphRag = { ...graphRag, ...stored, profile: JSON.parse(parsedJob.parsed_profile_json) };
         if (stored?.id) db.prepare('UPDATE jobs SET graph_job_id = ? WHERE id = ?').run(stored.id, parsedJob.id);
       } catch (graphRagErr) {
         console.warn('GraphRAG job ingestion failed:', graphRagErr.message);
-        graphRag = { ...graphRag, error: graphRagErr.message };
+        graphRag = { ...graphRag, error: graphRagErr.message, preparationStatus: 'required', preparationError: 'graph_preparation_failed' };
       }
     }
 
     const importSteps = {
       aiParsed: {
-        ok: Boolean(graphRag?.profile),
+        ok: qualityIssues.length === 0,
       },
       graphRagSaved: {
-        ok: Boolean(graphRag && !graphRag.error),
+        ok: Boolean(parsedJob?.changed && graphRag?.preparationStatus === 'ready' && !graphRag.error),
       },
       dbSaved: {
         ok: Boolean(parsedJob),
@@ -540,17 +737,27 @@ router.post('/parse-description', descriptionUpload.single('file'), async (req, 
       job: parsedJob,
       text: trimmedText,
       title: parsedJob?.title || resolvedTitle,
-      about_us: parsedJob?.about_us || profile.about_us || '',
-      description: parsedJob?.description || profile.description || '',
-      requirements: parsedJob?.requirements || profile.requirements || '',
+      company: parsedJob?.company || profile.company || '',
+      about_us: parsedJob?.about_us || profile.about_us,
+      description: parsedJob?.description || profile.description,
+      requirements: parsedJob?.requirements || profile.requirements,
       skills: parsedJob?.skills || extractedSkills || '',
-      benefits: parsedJob?.benefits || profile.benefits || '',
+      benefits: parsedJob?.benefits || profile.benefits,
       importSteps,
       graphRag,
+      matchingRunId: parsedJob?.matchingRunId || null,
+      matchingStatus: parsedJob?.matchingStatus || 'not_requested',
+      matchingStatusUrl: parsedJob?.matchingStatusUrl,
+      preparationStatus: graphRag?.preparationStatus || parsedJob?.preparationStatus || 'not_requested',
+      preparationError: graphRag?.preparationError,
+      preparedRevision: graphRag?.preparedRevision,
     });
   } catch (err) {
     if (err instanceof DuplicateError) return res.status(409).json(err.toJSON());
     console.error('Job description upload error:', err);
+    if (Number.isInteger(err.statusCode) && err.statusCode >= 400 && err.statusCode <= 599) {
+      return res.status(err.statusCode).json({ error: 'Job-Import fehlgeschlagen', detail: err.message });
+    }
     const message = String(err?.message || '');
 
     // Auch der fehlgeschlagene Versuch ist aufzeichnungspflichtig.

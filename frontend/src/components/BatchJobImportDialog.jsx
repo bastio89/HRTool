@@ -3,6 +3,7 @@ import { Upload, FileText, CheckCircle2, XCircle, Loader2, Play, Trash2, Chevron
 import { jobsApi } from '../api'
 import { Button } from './UI'
 import Modal from './Modal'
+import ImportMatchingStatus from './ImportMatchingStatus'
 import { useI18n } from '../I18nContext'
 
 const ALLOWED_TYPES = ['application/pdf']
@@ -44,7 +45,7 @@ export default function BatchJobImportDialog({ open = true, onClose, onImported 
   const { t } = useI18n()
   const [isDragging, setIsDragging] = useState(false)
   const [files, setFiles] = useState([])
-  const [importMode, setImportMode] = useState('fast')
+  const [importMode, setImportMode] = useState('llm')
   const [running, setRunning] = useState(false)
   const fileInputRef = useRef(null)
   const timerRef = useRef(null)
@@ -124,6 +125,8 @@ export default function BatchJobImportDialog({ open = true, onClose, onImported 
             graphRag: created.graphRag || null,
           },
           elapsed,
+          matchingRunId: created.matchingRunId,
+          matchingStatus: created.matchingStatus,
         })
       } catch (err) {
         const elapsed = item.startedAt ? Math.floor((Date.now() - item.startedAt) / 1000) : null
@@ -203,7 +206,7 @@ export default function BatchJobImportDialog({ open = true, onClose, onImported 
           {t('batch_job_import.mode_label')}
         </p>
         <div role="group" aria-labelledby="batch-job-import-mode-label" className="inline-flex rounded-[14px] bg-[#f5f5f7] dark:bg-[#2c2c2e] p-1">
-          {['fast', 'llm'].map((mode) => (
+          {['llm'].map((mode) => (
             <button
               key={mode}
               type="button"
@@ -303,6 +306,7 @@ export default function BatchJobImportDialog({ open = true, onClose, onImported 
                       )
                     })()}
                     <p className="text-[12px] text-[#34c759] mt-0.5">{t('batch_job_import.created')}{item.elapsed != null ? ` · ${item.elapsed}s` : ''}</p>
+                    <ImportMatchingStatus runId={item.matchingRunId} status={item.matchingStatus} />
                   </>
                 )}
                 {item.status === STATUS.ERROR && (

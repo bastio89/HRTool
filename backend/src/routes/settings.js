@@ -4,11 +4,18 @@ const { logAudit } = require('./audit');
 const { deleteCandidateTexts, deleteGraphCandidates } = require('../utils/graphRagCandidate');
 const { cleanupCandidateFiles } = require('../utils/candidateFiles');
 const { getAiConfig, normalizeAiBaseUrl, resolveAiProvider, resolveAiRuntimeBaseUrl, buildAiRequest, extractAiText, stripReasoningTags, fetchAiModels, filterModelsByKind, pingAiService, invalidateProviderCache, invalidateAiConfigCache, OPENROUTER_BASE_URL } = require('../aiConfig');
+const {
+  buildInfomaniakBaseUrl, getInfomaniakProductId, isInfomaniakHost, PRODUCT_ID_PATTERN,
+} = require('../infomaniakConfig');
 
 const router = express.Router();
 
 const isAdmin = (req) => req.user?.role === 'admin';
 const APIFY_TOKEN_SETTING_KEY = 'apify_token';
+
+function isInfomaniakAiBaseUrl(baseUrl) {
+  return Boolean(getInfomaniakProductId(baseUrl));
+}
 
 function forceOllamaForKnownLocalHost(baseUrl, provider) {
   try {
@@ -21,8 +28,15 @@ function forceOllamaForKnownLocalHost(baseUrl, provider) {
   }
 }
 
-function embeddingModelSuggestions(provider) {
+function embeddingModelSuggestions(provider, baseUrl) {
   const normalized = String(provider || '').trim().toLowerCase();
+  if (normalized === 'openai' && isInfomaniakAiBaseUrl(baseUrl)) {
+    return [
+      { name: 'bge_multilingual_gemma2' },
+      { name: 'mini_lm_l12_v2' },
+    ];
+  }
+
   if (normalized === 'ollama') {
     return [
       { name: 'nomic-embed-text' },
@@ -191,6 +205,7 @@ router.get('/ai/config', (req, res) => {
     const config = getAiConfig();
     res.json({
       baseUrl: config.baseUrl,
+      infomaniakProductId: config.infomaniakProductId,
       model: config.model,
       embeddingModel: config.embeddingModel,
       provider: config.provider,
@@ -218,6 +233,7 @@ router.get('/ai/config', (req, res) => {
  *           schema:
  *             properties:
  *               baseUrl: { type: string }
+ *               infomaniakProductId: { type: string, description: ProductID für api.infomaniak.com }
  *               model: { type: string }
  *     responses:
  *       200: { description: Konfiguration gespeichert }
@@ -228,7 +244,10 @@ router.put('/ai/config', (req, res) => {
       return res.status(403).json({ error: 'Nur Administratoren dürfen die KI-Konfiguration ändern' });
     }
 
-    const { baseUrl, model, embeddingModel, provider, apiKey, loggingEnabled, reasoningLevel } = req.body;
+    const {
+      baseUrl, model, embeddingModel, provider, apiKey, loggingEnabled, reasoningLevel,
+      infomaniakProductId,
+    } = req.body;
 
     if (typeof baseUrl !== 'string' || !baseUrl.trim()) {
       return res.status(400).json({ error: 'Host / Base-URL ist erforderlich' });
@@ -242,7 +261,7 @@ router.put('/ai/config', (req, res) => {
       ? String(reasoningLevel).trim().toLowerCase()
       : 'none';
 
-    const trimmedUrl = baseUrl.trim().replace(/\/+$/, '');
+    let trimmedUrl = baseUrl.trim().replace(/\/+$/, '');
     try {
       const parsed = new URL(trimmedUrl);
       if (!['http:', 'https:'].includes(parsed.protocol)) {
@@ -252,6 +271,20 @@ router.put('/ai/config', (req, res) => {
       return res.status(400).json({ error: 'Ungültige Host-URL' });
     }
 
+    const requestedProductId = infomaniakProductId == null
+      ? ''
+      : String(infomaniakProductId).trim();
+    const productId = requestedProductId || getInfomaniakProductId(trimmedUrl);
+    if (requestedProductId && !PRODUCT_ID_PATTERN.test(requestedProductId)) {
+      return res.status(400).json({ error: 'Infomaniak ProductID muss eine positive Zahl sein' });
+    }
+    if (isInfomaniakHost(trimmedUrl)) {
+      if (!PRODUCT_ID_PATTERN.test(productId)) {
+        return res.status(400).json({ error: 'Infomaniak ProductID ist erforderlich und muss eine positive Zahl sein' });
+      }
+      trimmedUrl = buildInfomaniakBaseUrl(productId);
+    }
+
     const normalizedEmbeddingModel = typeof embeddingModel === 'string' ? embeddingModel.trim() : '';
     const upsert = db.prepare(`INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))`);
     db.transaction(() => {
@@ -259,6 +292,9 @@ router.put('/ai/config', (req, res) => {
       upsert.run('ai_model', model.trim());
       if (normalizedEmbeddingModel) upsert.run('ai_embedding_model', normalizedEmbeddingModel);
       upsert.run('ai_provider', normalizedProvider);
+      if (infomaniakProductId != null || productId) {
+        upsert.run('ai_infomaniak_product_id', productId);
+      }
       upsert.run('ai_reasoning_level', normalizedReasoningLevel);
       if (typeof apiKey === 'string' && apiKey.trim()) upsert.run('ai_api_key', apiKey.trim());
       if (typeof loggingEnabled === 'boolean') upsert.run('ai_log_llm_calls', loggingEnabled ? '1' : '0');
@@ -270,6 +306,7 @@ router.put('/ai/config', (req, res) => {
 
     logAudit(req, 'ki-konfiguration-geändert', 'Setting', null, 'ai_config', {
       baseUrl: trimmedUrl,
+      infomaniakProductId: productId,
       model: model.trim(),
       embeddingModel: typeof embeddingModel === 'string' ? embeddingModel.trim() : undefined,
       provider: normalizedProvider,
@@ -280,6 +317,7 @@ router.put('/ai/config', (req, res) => {
     res.json({
       success: true,
       baseUrl: trimmedUrl,
+      infomaniakProductId: updatedConfig.infomaniakProductId,
       model: model.trim(),
       embeddingModel: normalizedEmbeddingModel || updatedConfig.embeddingModel,
       provider: normalizedProvider,
@@ -447,7 +485,7 @@ router.post('/ai/llm-test', async (req, res) => {
         provider,
         prompt,
         apiKey: requestApiKey,
-        options: { think: false, num_predict: 16 },
+        options: { think: false, num_predict: 128 },
       });
 
       const response = await fetch(url, { method: 'POST', headers, signal: ctrl.signal, body: JSON.stringify(body) });
@@ -624,10 +662,16 @@ router.get('/ai/embedding-models', async (req, res) => {
     }
 
     let models = [];
+    const isInfomaniak = provider === 'openai' && isInfomaniakAiBaseUrl(baseUrl);
+    const infomaniakModels = isInfomaniak ? embeddingModelSuggestions(provider, baseUrl) : [];
     try {
-      models = filterModelsByKind(await fetchAiModels(baseUrl, provider, 5000, requestApiKey), 'embedding');
-      if (models.length === 0) {
-        models = embeddingModelSuggestions(provider);
+      if (isInfomaniak) {
+        models = infomaniakModels;
+      } else {
+        models = filterModelsByKind(await fetchAiModels(baseUrl, provider, 5000, requestApiKey), 'embedding');
+        if (models.length === 0) {
+          models = embeddingModelSuggestions(provider);
+        }
       }
     } catch (err) {
       return res.status(502).json({
@@ -640,7 +684,13 @@ router.get('/ai/embedding-models', async (req, res) => {
       });
     }
 
-    res.json({ reachable: true, baseUrl, provider, models });
+    res.json({
+      reachable: true,
+      baseUrl,
+      provider,
+      models,
+      ...(isInfomaniak ? { recommendedModel: models[0]?.name } : {}),
+    });
   } catch (error) {
     console.error('Error listing embedding models:', error);
     res.status(500).json({ error: 'Fehler beim Laden der Embedding-Modelle', models: [] });

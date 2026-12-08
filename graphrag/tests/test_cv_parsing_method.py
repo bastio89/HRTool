@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -12,11 +13,14 @@ from services.llm import LLMService
 
 @pytest.mark.anyio
 async def test_parse_candidate_cv_marks_parsing_method_as_llm_on_success() -> None:
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "test prompt"
     service = LLMService(
         base_url="http://fake-ai",
         chat_model="test-model",
         embedding_model="test-embedding",
         embedding_dimensions=8,
+        prompt_service=prompt_service,
     )
 
     async def fake_generate_json(*args, **kwargs):
@@ -34,11 +38,14 @@ async def test_parse_candidate_cv_marks_parsing_method_as_llm_on_success() -> No
 
 @pytest.mark.anyio
 async def test_parse_candidate_cv_raises_with_context_when_llm_fails() -> None:
+    prompt_service = AsyncMock()
+    prompt_service.get_prompt.return_value = "test prompt"
     service = LLMService(
         base_url="http://fake-ai",
         chat_model="test-model",
         embedding_model="test-embedding",
         embedding_dimensions=8,
+        prompt_service=prompt_service,
     )
 
     async def failing_generate_json(*args, **kwargs):

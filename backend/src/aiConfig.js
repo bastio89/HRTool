@@ -53,6 +53,7 @@ function getAiConfig() {
   const config = modelConfigService.getAiConfig();
   return {
     baseUrl: config.baseUrl,
+    infomaniakProductId: config.infomaniakProductId,
     model: config.model,
     embeddingModel: config.embeddingModel,
     provider: config.provider,
@@ -250,9 +251,12 @@ function isEmbeddingModelName(modelName) {
     'text embedding',
     'all-minilm',
     'bge-',
+    'bge multilingual',
     'e5-',
     'gte-',
     'nomic-',
+    'mini lm',
+    'minilm',
     'mxbai-embed',
     'snowflake-arctic-embed',
     'instructor-',
@@ -281,6 +285,10 @@ function filterModelsByKind(models, kind = 'chat') {
   if (normalizedKind === 'embedding') {
     const filtered = mapped.filter((model) => isEmbeddingModelName(model.name));
     return filtered;
+  }
+
+  if (normalizedKind === 'chat') {
+    return mapped.filter((model) => !isEmbeddingModelName(model.name));
   }
 
   return mapped;

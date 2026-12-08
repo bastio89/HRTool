@@ -21,7 +21,7 @@ describe('settings AI llm-test route', () => {
       expect(options?.method).toBe('POST');
       const payload = JSON.parse(options.body);
       expect(payload.model).toBe('gemma4:26b');
-      expect(payload.options).toEqual(expect.objectContaining({ think: false }));
+      expect(payload.options).toEqual(expect.objectContaining({ think: false, num_predict: 128 }));
       expect(payload.prompt).toContain('Reply with exactly: OK');
 
       return {
@@ -314,5 +314,30 @@ describe('settings AI llm-test route', () => {
       'jinaai/jina-embeddings-v3',
       'BAAI/bge-m3',
     ]);
+  });
+
+  test('lists only Infomaniak-supported embedding models and recommends the multilingual model', async () => {
+    jest.doMock('../database', () => ({
+      prepare: () => ({ get: () => undefined, all: () => [], run: () => ({}) }),
+    }));
+    jest.doMock('../routes/audit', () => ({ logAudit: jest.fn() }));
+    global.fetch = jest.fn();
+
+    const settingsRouter = require('../routes/settings');
+    const app = express();
+    app.use(express.json());
+    app.use('/api/settings', settingsRouter);
+
+    const response = await request(app)
+      .get('/api/settings/ai/embedding-models')
+      .query({ baseUrl: 'https://api.infomaniak.com/2/ai/114669/openai', provider: 'openai' });
+
+    expect(response.status).toBe(200);
+    expect(response.body.models.map((m) => m.name)).toEqual([
+      'bge_multilingual_gemma2',
+      'mini_lm_l12_v2',
+    ]);
+    expect(response.body.recommendedModel).toBe('bge_multilingual_gemma2');
+    expect(global.fetch).not.toHaveBeenCalled();
   });
 });

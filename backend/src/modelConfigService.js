@@ -1,4 +1,5 @@
 const db = require('./database');
+const { getInfomaniakProductId } = require('./infomaniakConfig');
 
 const DEFAULT_CACHE_TTL_MS = 30_000;
 
@@ -56,6 +57,7 @@ class ModelConfigService {
       'ai_model',
       'ai_embedding_model',
       'ai_provider',
+      'ai_infomaniak_product_id',
       'ai_api_key',
       'ai_reasoning_level',
       'ai_log_llm_calls',
@@ -70,6 +72,7 @@ class ModelConfigService {
 
     return {
       baseUrl,
+      infomaniakProductId: rows.ai_infomaniak_product_id || getInfomaniakProductId(baseUrl),
       model,
       provider,
       apiKey: rows.ai_api_key || null,

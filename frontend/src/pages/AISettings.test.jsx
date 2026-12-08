@@ -130,4 +130,49 @@ describe('AISettings', () => {
       ([url, apiKey, provider]) => url === 'http://host.docker.internal:11434' && apiKey === '' && provider === 'ollama'
     )).toBe(true)
   })
+
+  test('uses the Infomaniak product ID as a separate URL setting', async () => {
+    settingsApi.getAiConfig.mockResolvedValue({
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'qwen/qwen3.8-27b',
+      embeddingModel: 'bge_multilingual_gemma2',
+      provider: 'openai',
+      apiKeyConfigured: false,
+      loggingEnabled: false,
+      source: { baseUrl: 'settings', model: 'settings', embeddingModel: 'settings' },
+    })
+    settingsApi.getAiModels.mockResolvedValue({ models: [{ name: 'qwen/qwen3.8-27b' }] })
+    settingsApi.getAiEmbeddingModels.mockResolvedValue({ models: [{ name: 'bge_multilingual_gemma2' }] })
+    settingsApi.saveAiConfig.mockResolvedValue({
+      baseUrl: 'https://api.infomaniak.com/2/ai/987654/openai',
+      infomaniakProductId: '987654',
+      model: 'qwen/qwen3.8-27b',
+      embeddingModel: 'bge_multilingual_gemma2',
+      provider: 'openai',
+      apiKeyConfigured: false,
+      loggingEnabled: false,
+      reasoningLevel: 'none',
+    })
+
+    render(
+      <I18nProvider>
+        <AISettings />
+      </I18nProvider>
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /Infomaniak/i }))
+    const productId = await screen.findByLabelText('Infomaniak ProductID')
+    expect(productId).toHaveValue('')
+    fireEvent.change(productId, { target: { value: '987654' } })
+    fireEvent.click(screen.getByRole('button', { name: /Speichern/i }))
+
+    await waitFor(() => {
+      expect(settingsApi.saveAiConfig).toHaveBeenCalledWith(
+        expect.objectContaining({
+          baseUrl: 'https://api.infomaniak.com/2/ai/987654/openai',
+          infomaniakProductId: '987654',
+        })
+      )
+    })
+  })
 })

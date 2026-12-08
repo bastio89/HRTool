@@ -14,7 +14,7 @@ const nativeFetch = global.fetch;
 const db = require('../database');
 const crmRouter = require('../routes/crm');
 const { parseCsv, toCsv, unprotectCell } = require('../crm/csv');
-const { splitIntoParts, plainText, LIMITS } = require('../crm/returnExport');
+const { buildReturnRows, splitIntoParts, plainText, LIMITS } = require('../crm/returnExport');
 const { extractJobSalary } = require('../crm/salary');
 const { sourceUrlFromText } = require('../jobSourceUrl');
 const { ensureMatchingPairSchema } = require('../matchingPairs');
@@ -490,11 +490,11 @@ describe('CRM return CSV', () => {
     const res = await request(app()).get('/api/crm/return/download').query({ method: 'ai', score_above: 80 });
     expect(res.status).toBe(200);
     expect(res.headers['content-disposition']).toBe('attachment; filename="hr-matching-rueckgabe-ki.csv"');
-    expect(res.text.startsWith('﻿UUID;Vorname;Nachname;Firma;Stelle;URL;Matching;Bewerbungsdatum;Startdatum;Ort;Lohnvorstellung;Anforderungen;Status\r\n')).toBe(true);
+    expect(res.text.startsWith('﻿UUID;Vorname;Nachname;Firma;Stelle;URL;SkillMatching;KIMatching;Bewerbungsdatum;Startdatum;Ort;Lohnvorstellung;Anforderungen;Status\r\n')).toBe(true);
     const rows = parseCsv(res.text).slice(1).filter(row => row[0] === '11111111-1111-4111-8111-111111111111');
     expect(rows).toEqual([[
       '11111111-1111-4111-8111-111111111111', 'Maria', `Rück ${marker}`, 'Beispiel AG', `Projektleitung ${marker}`,
-      `https://example.org/stellen/${marker}/123`, '87.5', '', '', 'Zürich', "CHF 110'000 - 125'000", '• Projektmanagement\n• Deutsch & Englisch', '',
+      `https://example.org/stellen/${marker}/123`, '40', '87.5', '', '', 'Zürich', "CHF 110'000 - 125'000", '• Projektmanagement\n• Deutsch & Englisch', '',
     ]]);
     expect(res.text).not.toMatch(/[<>]/);
 
@@ -502,10 +502,31 @@ describe('CRM return CSV', () => {
     expect(vector.status).toBe(404);
   });
 
+  test('writes both scores: the chosen method selects the pairs, the other score is added or left empty', async () => {
+    const crmUuid = '11111111-1111-4111-8111-111111111111';
+    const byJob = async (query) => {
+      const res = await request(app()).get('/api/crm/return/download').query(query);
+      expect(res.status).toBe(200);
+      const rows = parseCsv(res.text).slice(1).filter(row => row[0] === crmUuid);
+      return Object.fromEntries(rows.map(row => [row[4], [row[6], row[7]]]));
+    };
+
+    // Skill-Matching waehlt die Paarungen mit Skill-Ergebnis; der KI-Wert steht daneben.
+    expect(await byJob({ method: 'vector' })).toEqual({ [`Projektleitung ${marker}`]: ['40', '87.5'] });
+    // KI-Matching: ohne Skill-Ergebnis bleibt SkillMatching leer, nicht 0.
+    expect(await byJob({ method: 'ai', score_above: 70 })).toEqual({
+      [`Projektleitung ${marker}`]: ['40', '87.5'],
+      [`Business Analyst ${marker}`]: ['', '72'],
+    });
+    // Der Schwellenwert gilt fuer die gewaehlte Methode, nicht fuer den Wert daneben.
+    // (KI-Wert 87.5 liegt ueber 40, der Skill-Wert 40 nicht.)
+    expect(buildReturnRows(db, { method: 'vector', scoreAbove: 40 }).rows.filter(row => row[0] === crmUuid)).toEqual([]);
+  });
+
   test('uses the salary field of the job before the text and rejects bad input', async () => {
     const res = await request(app()).get('/api/crm/return/download').query({ method: 'ai', score_above: 70 });
     const analyst = parseCsv(res.text).find(row => row[4] === `Business Analyst ${marker}`);
-    expect(analyst[10]).toBe('CHF 95000');
+    expect(analyst[11]).toBe('CHF 95000');
     expect((await request(app()).get('/api/crm/return/preview').query({ method: 'x' })).status).toBe(400);
     expect((await request(app()).get('/api/crm/return/preview').query({ method: 'ai', score_above: 120 })).status).toBe(400);
   });
@@ -528,7 +549,7 @@ describe('CRM return CSV', () => {
   });
 
   test('splits into files of at most 5000 rows and below 5 MiB', () => {
-    const row = ['u', 'v', 'n', 'f', 's', 'https://x', '50', '', '', 'o', '', 'x'.repeat(LIMITS.text), ''];
+    const row = ['u', 'v', 'n', 'f', 's', 'https://x', '50', '60', '', '', 'o', '', 'x'.repeat(LIMITS.text), ''];
     const parts = splitIntoParts(Array.from({ length: 600 }, () => row));
     expect(parts.length).toBeGreaterThan(2);
     for (const part of parts) expect(Buffer.byteLength(toCsv(part), 'utf8')).toBeLessThan(5 * 1024 * 1024);

@@ -2067,7 +2067,7 @@ export default {
   'crm.status_updated': "Updated (new CV)",
   'crm.status_unchanged': "Updated (CV unchanged)",
   'crm.return_title': "2. Return CSV for the CRM",
-  'crm.return_description': "One row per CRM candidate and job with the latest matching result. Only what the CRM accepts is included: CRM candidates, jobs with company, title and a valid URL. Salary is the salary stated in the job ad, if any.",
+  'crm.return_description': "One row per CRM candidate and job with the latest results of skill matching (column SkillMatching) and AI matching (column KIMatching). The \"Matching\" selection decides which pairs are included and which score the threshold applies to; if the other score is missing, its column stays empty. Only what the CRM accepts is included: CRM candidates, jobs with company, title and a valid URL. Salary is the salary stated in the job ad, if any.",
   'crm.method': "Matching",
   'crm.method_ai': "AI matching",
   'crm.method_vector': "Skill matching",

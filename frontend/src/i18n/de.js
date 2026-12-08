@@ -2067,7 +2067,7 @@ export default {
   'crm.status_updated': "Aktualisiert (neues CV)",
   'crm.status_unchanged': "Aktualisiert (CV unverändert)",
   'crm.return_title': "2. Rückgabe-CSV für das CRM",
-  'crm.return_description': "Eine Zeile je CRM-Kandidat und Stelle mit dem letzten Matching-Ergebnis. Enthalten ist nur, was das CRM annimmt: CRM-Kandidaten, Stellen mit Firma, Titel und gültiger URL. Lohnvorstellung ist der Lohn laut Stellenbeschreibung, sofern angegeben.",
+  'crm.return_description': "Eine Zeile je CRM-Kandidat und Stelle mit den letzten Ergebnissen von Skill-Matching (Spalte SkillMatching) und KI-Matching (Spalte KIMatching). Die Auswahl unter „Matching“ bestimmt, welche Paarungen enthalten sind und worauf sich der Matchingwert bezieht; fehlt der andere Wert, bleibt seine Spalte leer. Enthalten ist nur, was das CRM annimmt: CRM-Kandidaten, Stellen mit Firma, Titel und gültiger URL. Lohnvorstellung ist der Lohn laut Stellenbeschreibung, sofern angegeben.",
   'crm.method': "Matching",
   'crm.method_ai': "KI-Matching",
   'crm.method_vector': "Skill-Matching",

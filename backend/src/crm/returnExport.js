@@ -1,8 +1,11 @@
-// Rueckgabe-CSV an das CRM: je CRM-Kandidat und Stelle eine Zeile mit dem
-// letzten Matching-Ergebnis (KI oder 3D, getrennte Dateien). Das CRM
-// uebernimmt eine Datei nur ganz oder gar nicht; deshalb kommt hier nur
-// hinein, was die CRM-Pruefung besteht. Alles andere wird mit Grund
-// ausgewiesen. Format: README, Abschnitt "CRM-Schnittstelle".
+// Rueckgabe-CSV an das CRM: je CRM-Kandidat und Stelle eine Zeile mit den
+// letzten Matching-Ergebnissen, Skill-Matching und KI-Matching in eigenen
+// Spalten. Die gewaehlte Methode bestimmt, welche Paarungen enthalten sind
+// und worauf sich der Schwellenwert bezieht; der Wert der anderen Methode
+// steht daneben, sofern es ihn gibt. Das CRM uebernimmt eine Datei nur ganz
+// oder gar nicht; deshalb kommt hier nur hinein, was die CRM-Pruefung
+// besteht. Alles andere wird mit Grund ausgewiesen. Format: README,
+// Abschnitt "CRM-Schnittstelle".
 
 const { toCsv } = require('./csv');
 const { CRM_SOURCE } = require('./candidateImport');
@@ -11,7 +14,8 @@ const { extractJobSalary } = require('./salary');
 const { backfillJobUrls } = require('../jobSourceUrl');
 
 const METHODS = { ai: 'KI-Matching', vector: '3D-Matching' };
-const HEADER = ['UUID', 'Vorname', 'Nachname', 'Firma', 'Stelle', 'URL', 'Matching', 'Bewerbungsdatum', 'Startdatum', 'Ort', 'Lohnvorstellung', 'Anforderungen', 'Status'];
+const OTHER_METHOD = { ai: 'vector', vector: 'ai' };
+const HEADER = ['UUID', 'Vorname', 'Nachname', 'Firma', 'Stelle', 'URL', 'SkillMatching', 'KIMatching', 'Bewerbungsdatum', 'Startdatum', 'Ort', 'Lohnvorstellung', 'Anforderungen', 'Status'];
 const LIMITS = {
   rows: 5000,
   // 5 MiB je Datei laut CRM; etwas Reserve fuer Kodierungsunterschiede.
@@ -78,7 +82,9 @@ function urlProblem(raw) {
   return null;
 }
 
+// Ein fehlendes Ergebnis bleibt leer, nicht 0: es wurde nicht berechnet.
 function formatScore(score) {
+  if (score === null || score === undefined) return '';
   const value = Math.max(0, Math.min(100, Number(score)));
   return Number.isInteger(value) ? String(value) : value.toFixed(1).replace(/\.0$/, '');
 }
@@ -96,19 +102,21 @@ function loadPairs(db, method, threshold) {
   ensureMatchingPairSchema(db);
   backfillMatchingPairs(db);
   backfillJobUrls(db);
-  const params = [method, CRM_SOURCE];
+  const params = [OTHER_METHOD[method], method, CRM_SOURCE];
   let where = 'mp.method = ? AND c.source = ?';
   if (threshold !== null) {
     where += ' AND mp.score > ?';
     params.push(threshold);
   }
   return db.prepare(`
-    SELECT mp.score, mp.candidate_id, mp.job_id,
+    SELECT mp.score, other.score AS other_score, mp.candidate_id, mp.job_id,
       c.uuid::text AS candidate_uuid, c.name AS candidate_name, c.crm_first_name, c.crm_last_name,
       j.title, j.company, j.url, j.location, j.salary, j.requirements, j.description, j.benefits, j.about_us, j.raw_text
     FROM matching_pair_results mp
     JOIN candidates c ON c.id = mp.candidate_id
     JOIN jobs j ON j.id = mp.job_id
+    LEFT JOIN matching_pair_results other
+      ON other.candidate_id = mp.candidate_id AND other.job_id = mp.job_id AND other.method = ?
     WHERE ${where}
     ORDER BY c.uuid, mp.score DESC, j.id
   `).all(...params);
@@ -170,6 +178,8 @@ function buildReturnRows(db, { method, scoreAbove } = {}) {
     seen.add(key);
     const requirements = plainText(pair.requirements) || plainText(pair.description);
     const salary = plainText(pair.salary) || extractJobSalary([pair.raw_text, pair.description, pair.requirements, pair.benefits, pair.about_us]) || '';
+    const skillScore = method === 'vector' ? pair.score : pair.other_score;
+    const aiScore = method === 'ai' ? pair.score : pair.other_score;
     rows.push([
       pair.candidate_uuid.toLowerCase(),
       limitText(plainText(pair.crm_first_name)),
@@ -177,7 +187,8 @@ function buildReturnRows(db, { method, scoreAbove } = {}) {
       limitText(company),
       limitText(title),
       url,
-      formatScore(pair.score),
+      formatScore(skillScore),
+      formatScore(aiScore),
       '',
       '',
       limitText(plainText(pair.location)),

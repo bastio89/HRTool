@@ -846,6 +846,17 @@ export default {
   'detail.interview_fazit': 'Summary',
   'detail.added_on': 'Added',
   'detail.present': 'Present',
+  'detail.matchings_title': 'Matching results',
+  'detail.matchings_hint': 'Latest result per job from skill matching and AI matching. Newest first.',
+  'detail.matchings_empty': 'This candidate has not been matched with any job yet.',
+  'detail.matchings_error': 'The matching results could not be loaded.',
+  'detail.matchings_last': 'Last calculated',
+  'detail.matchings_calculated_at': 'Calculated on',
+  'detail.matchings_details_show': 'Show details',
+  'detail.matchings_details_hide': 'Hide details',
+  'detail.matchings_qualified': 'All must-have skills covered',
+  'detail.matchings_not_qualified': 'Not all must-have skills covered',
+  'detail.matchings_open_run': 'Open in matching',
   'detail.file_format_hint': 'PDF, Word, JPG, PNG — max. 10 MB',
 
   // User Management

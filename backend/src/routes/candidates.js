@@ -4,6 +4,7 @@ const fs = require('fs');
 const db = require('../database');
 const { logAudit } = require('./audit');
 const { enqueueMatchingImport } = require('../matchingImports');
+const { METHODS, backfillMatchingPairs, ensureMatchingPairSchema } = require('../matchingPairs');
 const { writeCandidateHistory, writeCandidateText } = require('../utils/candidateImportPersistence');
 const {
   deleteCandidateTexts,
@@ -613,6 +614,115 @@ router.get('/:id/history', (req, res) => {
   } catch (err) {
     console.error('Error fetching candidate history:', err);
     res.status(500).json({ error: 'Fehler beim Laden der Historie' });
+  }
+});
+
+function parseResultList(value) {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value);
+    return Array.isArray(parsed) ? parsed.filter(item => typeof item === 'string' && item.trim()) : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+const matchedAtTime = (result) => (result?.matchedAt ? new Date(result.matchedAt).getTime() || 0 : 0);
+
+/**
+ * @swagger
+ * /candidates/{id}/matchings:
+ *   get:
+ *     summary: Matching-Ergebnisse eines Bewerbers (je Stelle Skill- und KI-Matching)
+ *     description: >
+ *       Je Stelle das letzte Ergebnis von Skill-Matching (`skill`) und KI-Matching (`ai`)
+ *       aus matching_pair_results; nicht berechnete Ergebnisse sind `null`. Neueste zuerst.
+ *       Fachbereich sieht nur Ergebnisse zu ihm zugewiesenen Stellen.
+ *     tags: [Candidates]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Liste der Stellen mit Matching-Ergebnissen }
+ *       404: { description: Bewerber nicht gefunden }
+ */
+router.get('/:id/matchings', (req, res) => {
+  try {
+    const candidateId = Number(req.params.id);
+    if (!Number.isInteger(candidateId) || candidateId <= 0) {
+      return res.status(400).json({ error: 'Ungültige Bewerber-ID' });
+    }
+    if (!db.prepare('SELECT id FROM candidates WHERE id = ?').get(candidateId)) {
+      return res.status(404).json({ error: 'Bewerber nicht gefunden' });
+    }
+    ensureMatchingPairSchema(db);
+    try {
+      // Aeltere Laeufe aus der Historie, die noch nicht je Paarung erfasst sind.
+      backfillMatchingPairs(db);
+    } catch (err) {
+      console.warn('Matching-Ergebnisse: Nachtragen aus der Historie fehlgeschlagen:', err.message);
+    }
+
+    const params = [candidateId];
+    let jobFilter = '';
+    // Fachbereich sieht nur die ihm zugewiesenen Stellen (wie in routes/jobs.js).
+    if (req.user?.role === 'fachbereich') {
+      jobFilter = ' AND mp.job_id IN (SELECT job_id FROM user_job_access WHERE user_id = ?)';
+      params.push(req.user.id);
+    }
+    const rows = db.prepare(`
+      SELECT mp.method, mp.job_id, mp.score, mp.hard_skill_score, mp.soft_skill_score, mp.qualified,
+             mp.summary, mp.strengths, mp.weaknesses, mp.model, mp.matched_at, mp.matching_result_id,
+             j.title AS job_title, j.company AS job_company, j.location AS job_location, j.status AS job_status
+      FROM matching_pair_results mp
+      JOIN jobs j ON j.id = mp.job_id
+      WHERE mp.candidate_id = ?${jobFilter}
+    `).all(...params);
+
+    const byJob = new Map();
+    for (const row of rows) {
+      if (!METHODS.includes(row.method)) continue;
+      const entry = byJob.get(row.job_id) || {
+        jobId: row.job_id,
+        jobTitle: row.job_title,
+        jobCompany: row.job_company || null,
+        jobLocation: row.job_location || null,
+        jobStatus: row.job_status || null,
+        skill: null,
+        ai: null,
+      };
+      const result = {
+        score: Number(row.score),
+        matchedAt: row.matched_at || null,
+        summary: row.summary || null,
+        matchingResultId: row.matching_result_id ?? null,
+      };
+      if (row.method === 'vector') {
+        entry.skill = {
+          ...result,
+          hardSkillScore: row.hard_skill_score === null || row.hard_skill_score === undefined ? null : Number(row.hard_skill_score),
+          softSkillScore: row.soft_skill_score === null || row.soft_skill_score === undefined ? null : Number(row.soft_skill_score),
+          qualified: row.qualified === null || row.qualified === undefined ? null : Boolean(row.qualified),
+        };
+      } else {
+        entry.ai = {
+          ...result,
+          strengths: parseResultList(row.strengths),
+          weaknesses: parseResultList(row.weaknesses),
+          model: row.model || null,
+        };
+      }
+      byJob.set(row.job_id, entry);
+    }
+
+    const latest = (entry) => Math.max(matchedAtTime(entry.skill), matchedAtTime(entry.ai));
+    const data = [...byJob.values()].sort((a, b) => latest(b) - latest(a) || a.jobId - b.jobId);
+    res.json({ data });
+  } catch (err) {
+    console.error('Error fetching candidate matchings:', err);
+    res.status(500).json({ error: 'Fehler beim Laden der Matching-Ergebnisse' });
   }
 });
 

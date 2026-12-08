@@ -286,6 +286,7 @@ export const candidatesApi = {
   },
   getById: (id) => request(`/candidates/${id}`),
   getHistory: (id) => request(`/candidates/${id}/history`),
+  getMatchings: (id) => request(`/candidates/${id}/matchings`),
   create: (data) => request('/candidates', { method: 'POST', body: JSON.stringify(data) }),
   update: (id, data) => request(`/candidates/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   delete: (id) => request(`/candidates/${id}`, { method: 'DELETE' }),

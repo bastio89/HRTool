@@ -846,6 +846,17 @@ export default {
   'detail.interview_fazit': 'Fazit',
   'detail.added_on': 'Hinzugefügt',
   'detail.present': 'Heute',
+  'detail.matchings_title': 'Matching-Ergebnisse',
+  'detail.matchings_hint': 'Letztes Ergebnis je Stelle aus Skill-Matching und KI-Matching. Neueste zuerst.',
+  'detail.matchings_empty': 'Dieser Bewerber wurde noch mit keiner Stelle gematcht.',
+  'detail.matchings_error': 'Die Matching-Ergebnisse konnten nicht geladen werden.',
+  'detail.matchings_last': 'Zuletzt berechnet',
+  'detail.matchings_calculated_at': 'Berechnet am',
+  'detail.matchings_details_show': 'Details anzeigen',
+  'detail.matchings_details_hide': 'Details ausblenden',
+  'detail.matchings_qualified': 'Alle Muss-Skills abgedeckt',
+  'detail.matchings_not_qualified': 'Nicht alle Muss-Skills abgedeckt',
+  'detail.matchings_open_run': 'Im Matching öffnen',
   'detail.file_format_hint': 'PDF, Word, JPG, PNG — max. 10 MB',
 
   // User Management

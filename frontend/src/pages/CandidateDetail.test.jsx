@@ -9,6 +9,7 @@ vi.mock('../api', () => ({
   candidatesApi: {
     getById: vi.fn().mockResolvedValue({ id: 42, uuid: 'candidate-uuid', name: 'Anna Muster' }),
     getHistory: vi.fn().mockResolvedValue({ entries: [], stageChanges: [], interviews: [] }),
+    getMatchings: vi.fn().mockResolvedValue({ data: [] }),
   },
   activitiesApi: { getByCandidate: vi.fn().mockResolvedValue({ data: [] }) },
   uploadsApi: { getByCandidate: vi.fn().mockResolvedValue({ data: [] }) },
@@ -42,4 +43,5 @@ test.each([
 
   expect(await screen.findByText(label)).toHaveTextContent(`${label} 42`)
   expect(screen.queryByText('candidate-uuid')).not.toBeInTheDocument()
+  expect(await screen.findByRole('heading', { name: locale === 'de' ? 'Matching-Ergebnisse' : 'Matching results' })).toBeInTheDocument()
 })

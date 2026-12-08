@@ -63,6 +63,7 @@
 - **Datei-Vorschau** — PDFs und Bilder direkt im Browser anzeigen
 - **Sterne-Bewertung** — 1–5 Sterne in 4 Kategorien: Gesamt, Fachlich, Persönlich, Kulturfit
 - **Pipeline-Historie** — Vollständige Stufenwechsel-Chronik pro Bewerber
+- **Matching-Ergebnisse im Profil** — Je Stelle das letzte Ergebnis von Skill-Matching und KI-Matching direkt beim Bewerber, mit Hard-/SoftSkill, Zusammenfassung, Stärken und Schwächen (`GET /api/candidates/{id}/matchings`; Fachbereich sieht nur zugewiesene Stellen)
 - **Druckansicht** — Mit optionaler Anonymisierung für neutrale Bewertung
 
 ### 🔍 Erweiterte Suche & Filter

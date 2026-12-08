@@ -14,6 +14,7 @@ import Modal from '../components/Modal'
 import CandidatePrintProfile from '../components/CandidatePrintProfile'
 import SendEmailModal from '../components/SendEmailModal'
 import CommentSection from '../components/CommentSection'
+import CandidateMatchingResults from '../components/CandidateMatchingResults'
 import { localeTag } from '../utils/format'
 
 const ACTIVITY_TYPES = ['Notiz', 'Anruf', 'E-Mail', 'Interview', 'Angebot', 'Absage', 'Pipeline']
@@ -361,6 +362,9 @@ export default function CandidateDetail() {
           </div>
         </div>
       </div>
+
+      {/* Matching-Ergebnisse (Skill- und KI-Matching je Stelle) */}
+      <CandidateMatchingResults candidateId={candidateId} />
 
       {/* Work History Timeline */}
       {workHistory.length > 0 && (

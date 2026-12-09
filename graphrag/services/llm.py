@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Awaitable, Callable
+from copy import copy
+from dataclasses import replace
 import asyncio
 import hashlib
 import json
@@ -9,9 +12,11 @@ import math
 import os
 import re
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
+import psycopg
 from services.postgres_store import PostgresStore
 from services.model_config import ModelConfigService, ModelRuntimeConfig
 from services.prompt_service import PromptNotFoundError, PromptService, PromptServiceUnavailableError
@@ -21,6 +26,7 @@ from services.work_history_recovery import recover_work_history_from_text
 from models import (
     CandidateProfileExtraction,
     EducationHistoryExtraction,
+    JobSkillExtraction,
     JobProfileExtraction,
     LLMRerankResponse,
     WorkHistoryExtraction,
@@ -28,6 +34,11 @@ from models import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _openai_api_base_url(base_url: str) -> str:
+    normalized = base_url.rstrip("/")
+    return normalized if normalized.endswith("/v1") else f"{normalized}/v1"
 
 
 def _normalize_job_skill_items(value: Any) -> list[dict[str, Any]]:
@@ -113,6 +124,21 @@ _ROLE_TITLE_PATTERN = re.compile(
 
 
 class LLMService:
+    RERANK_OUTPUT_TOKEN_LIMIT = 4096
+    JOB_PROFILE_OUTPUT_TOKEN_LIMIT = 8192
+    JOB_PROFILE_LIGHTWEIGHT_OUTPUT_TOKEN_LIMIT = 4096
+
+    RERANK_INSTRUCTION = (
+        "Bewerte die Kandidatinnen und Kandidaten relativ zueinander und erkläre die Rangfolge nachvollziehbar. "
+        "Die Antwort muss für jedes Objekt candidate_id, score, explanation, strengths und weaknesses enthalten. "
+        "strengths und weaknesses müssen jeweils Arrays mit 3 bis 5 prägnanten, aber inhaltlich konkreten Punkten sein. "
+        "Jeder Punkt soll eine echte fachliche oder fachnahe Aussage enthalten, keine generischen Floskeln. "
+        "Nenne pro Punkt nach Möglichkeit konkrete Skills, Erfahrungsaspekte, Rollenbezüge, Standort- oder Sprach-Aspekte. "
+        "Die explanation muss 2 bis 4 Sätze lang sein, das Gesamturteil enthalten und auf die wichtigsten Abwägungen eingehen. "
+        "Vermeide Wiederholungen zwischen strengths, weaknesses und explanation. "
+        "Wenn etwas nicht belegt ist, schreibe das explizit als Unsicherheit statt es zu erfinden."
+    )
+
     def __init__(
         self,
         base_url: str,
@@ -146,6 +172,10 @@ class LLMService:
         self.postgres_store = PostgresStore(database_url) if database_url else None
         self.model_config_service = model_config_service
         self.prompt_service = prompt_service
+        self._matching_frozen = False
+        self._owns_client = True
+        self._infomaniak_embedding_semaphore = asyncio.Semaphore(1)
+        self.before_model_call: Callable[[], Awaitable[None]] | None = None
         self._static_chat_config = ModelRuntimeConfig(
             task="chat",
             provider=self.provider,
@@ -166,7 +196,60 @@ class LLMService:
             lambda: deque(maxlen=self.parse_latency_window_size)
         )
         self._latency_counts: dict[str, int] = defaultdict(int)
+        timeout_value = os.environ.get("GRAPHRAG_CHAT_TIMEOUT_SECONDS", "120")
+        try:
+            self.chat_timeout_seconds = int(timeout_value)
+        except ValueError as error:
+            raise ValueError("GRAPHRAG_CHAT_TIMEOUT_SECONDS muss eine positive ganze Zahl sein.") from error
+        if self.chat_timeout_seconds <= 0:
+            raise ValueError("GRAPHRAG_CHAT_TIMEOUT_SECONDS muss eine positive ganze Zahl sein.")
         self.client = httpx.AsyncClient(timeout=120.0)
+
+    async def freeze_matching(
+        self, method: Literal["vector", "ai"], *, connection: psycopg.AsyncConnection[Any] | None = None,
+    ) -> tuple[LLMService, dict[str, Any]]:
+        task = "embedding" if method == "vector" else "chat"
+        runtime = await self.model_config_service.snapshot(task, connection=connection) if self.model_config_service else (
+            self._static_embedding_config if method == "vector" else self._static_chat_config
+        )
+        runtime = replace(
+            runtime, base_url=runtime.base_url or self.base_url,
+            model=runtime.model or (self.embedding_model if method == "vector" else self.chat_model),
+            api_key=runtime.api_key if runtime.api_key is not None else self.api_key,
+            reasoning_level=runtime.reasoning_level or self.reasoning_level,
+        )
+        frozen = copy(self)
+        frozen.model_config_service = None
+        frozen._matching_frozen = True
+        frozen._owns_client = False
+        configuration: dict[str, Any] = {
+            "provider": runtime.provider, "base_url": runtime.base_url, "model": runtime.model,
+        }
+        if method == "vector":
+            frozen._static_embedding_config = runtime
+            frozen.embedding_model = runtime.model
+            configuration["dimensions"] = frozen.embedding_dimensions
+        else:
+            if self.prompt_service is None:
+                raise RuntimeError("AI-Matching benoetigt konfigurierte Datenbank-Prompts.")
+            frozen._static_chat_config = runtime
+            frozen.chat_model = runtime.model
+            frozen.prompt_service = await self.prompt_service.snapshot(
+                ["matching_rerank", "json_only_response_instruction"], connection=connection,
+            )
+            prompt = await frozen.prompt_service.get_prompt_record("matching_rerank")
+            configuration.update({
+                "reasoning_level": runtime.reasoning_level,
+                "prompt": prompt["template"], "prompt_version": prompt["version"],
+                "fixed_instruction": self.RERANK_INSTRUCTION,
+                "json_instruction": await frozen._resolve_json_response_instruction(),
+                "generation_parameters": {
+                    "temperature": 0, "max_tokens": self.RERANK_OUTPUT_TOKEN_LIMIT,
+                    "think": frozen.enable_reasoning if runtime.provider == "ollama" else None,
+                },
+                "schema_version": "selected-pair-v1",
+            })
+        return frozen, configuration
 
     @staticmethod
     def _normalize_provider(provider: str) -> str:
@@ -184,6 +267,17 @@ class LLMService:
         if self.model_config_service is not None:
             return await self.model_config_service.get_embedding_model()
         return self._static_embedding_config
+
+    async def get_embedding_cache_key(self) -> str:
+        runtime = await self._resolve_embedding_config()
+        configuration = {
+            "provider": self._normalize_provider(runtime.provider),
+            "base_url": runtime.base_url.rstrip("/"),
+            "model": runtime.model,
+            "dimensions": self.embedding_dimensions,
+        }
+        encoded = json.dumps(configuration, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
     async def _resolve_prompt(self, key: str) -> str:
         if self.prompt_service is None:
@@ -203,7 +297,8 @@ class LLMService:
         return await self._resolve_prompt("json_only_response_instruction")
 
     async def close(self) -> None:
-        await self.client.aclose()
+        if self._owns_client:
+            await self.client.aclose()
 
     @staticmethod
     def _extract_skill_names(parsed_result: dict[str, Any] | None) -> str | None:
@@ -368,23 +463,35 @@ class LLMService:
 
         if provider == "openrouter":
             headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-            request_url = f"{base_url}/chat/completions"
+            request_url = f"{_openai_api_base_url(base_url)}/chat/completions"
+            effective_reasoning_level = "none" if use_reasoning is False else reasoning_level
+            user_message = (
+                f"{await self._resolve_json_response_instruction()}\n\nEingabe:\n{user_content}"
+            )
+            qwen_non_thinking = (
+                effective_reasoning_level == "none"
+                and "qwen" in chat_model.casefold()
+            )
+            if qwen_non_thinking:
+                user_message += "\n/no_think"
             request_body = {
                 "model": chat_model,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {
-                        "role": "user",
-                        "content": f"{await self._resolve_json_response_instruction()}\n\nEingabe:\n{user_content}",
-                    },
+                    {"role": "user", "content": user_message},
                 ],
                 "temperature": 0,
                 "max_tokens": num_predict,
                 # "exclude" only hides reasoning from the response but still burns completion
-                # tokens on hidden thinking, which truncated JSON output for longer CVs.
-                # "enabled": False actually turns reasoning generation off.
-                "reasoning": {"enabled": False} if reasoning_level == "none" else {"effort": reasoning_level},
+                # tokens on hidden thinking, which can truncate the requested JSON.
+                "reasoning": (
+                    {"enabled": False}
+                    if effective_reasoning_level == "none"
+                    else {"effort": effective_reasoning_level}
+                ),
             }
+            if qwen_non_thinking:
+                request_body["chat_template_kwargs"] = {"enable_thinking": False}
         else:
             headers = {}
             request_url = f"{base_url}/api/chat"
@@ -415,7 +522,14 @@ class LLMService:
         output_tokens: int | None = None
 
         try:
-            response = await self.client.post(request_url, headers=headers, json=request_body)
+            if self.before_model_call is not None:
+                await self.before_model_call()
+            response = await self.client.post(
+                request_url,
+                headers=headers,
+                json=request_body,
+                timeout=self.chat_timeout_seconds,
+            )
             if getattr(response, "status_code", None) == 401 and not _auth_retry and self.model_config_service is not None:
                 self.model_config_service.invalidate("chat")
                 refreshed_config = await self._resolve_chat_config()
@@ -682,23 +796,6 @@ class LLMService:
                 return " ".join(parts)
         return None
 
-    async def _extract_candidate_name(self, raw_text: str) -> str | None:
-        parsed = await self._generate_json(
-            system_prompt=await self._resolve_prompt(
-                "candidate_name_extraction",
-            ),
-            user_content=raw_text,
-            num_predict=120,
-            required_keys=("name",),
-            call_context="candidate-parser",
-            use_reasoning=False,
-        )
-        value = parsed.get("name")
-        if isinstance(value, str):
-            stripped = value.strip()
-            return stripped if stripped else None
-        return None
-
     @staticmethod
     def _normalize_candidate_skills(value: Any) -> list[dict[str, Any]]:
         if isinstance(value, str):
@@ -838,22 +935,10 @@ class LLMService:
                 f"Candidate CV parsing failed during validation ({type(exc).__name__}: {exc})"
             ) from exc
         if self._is_unreliable_candidate_name(result.name):
-            recovered_name: str | None = None
-            try:
-                recovered_name = await self._extract_candidate_name(raw_text)
-            except Exception:
-                recovered_name = None
-
-            if self._is_unreliable_candidate_name(recovered_name):
-                recovered_name = self._infer_candidate_name_from_text(raw_text)
-
+            recovered_name = self._infer_candidate_name_from_text(raw_text)
             if not self._is_unreliable_candidate_name(recovered_name):
-                logger.warning(
-                    "parse_candidate_cv: replaced unreliable name %r with recovered name %r",
-                    result.name,
-                    recovered_name,
-                )
-                result.name = recovered_name or result.name
+                logger.info("parse_candidate_cv: recovered candidate name from CV text")
+                result.name = recovered_name
 
         if not result.work_history:
             recovered_work_history = recover_work_history_from_text(raw_text)
@@ -919,6 +1004,29 @@ class LLMService:
         self._record_parse_latency("candidate", elapsed_ms)
         return result
 
+    async def extract_job_skills(self, raw_text: str) -> list[JobSkillExtraction]:
+        parsed = await self._generate_json(
+            system_prompt=(
+                "Extrahiere aus dem Text ausschließlich konkrete, ausdrücklich belegte berufliche Skills. "
+                "Gib nur ein gültiges JSON-Objekt mit dem Schlüssel required_skills zurück. "
+                "Jeder Eintrag ist ein kurzes Skill-Label mit name, category (HardSkill, SoftSkill oder null) "
+                "und priority (Mandatory oder NiceToHave). Keine ganzen Sätze, Werbetexte, Aufgabenbeschreibungen, "
+                "Kontaktangaben oder allgemeinen Arbeitsbedingungen als Skills ausgeben. "
+                "Nenne einzelne relevante Fachkenntnisse, Werkzeuge, Methoden und klar benannte Kompetenzen. "
+                "Wenn der Text keine Skills nennt, gib required_skills als leeres Array zurück."
+            ),
+            user_content=raw_text,
+            num_predict=2048,
+            required_keys=("required_skills",),
+            preferred_keys=("required_skills",),
+            call_context="job-skill-extraction",
+            use_reasoning=False,
+        )
+        return [
+            JobSkillExtraction.model_validate(skill)
+            for skill in _normalize_job_skill_items(parsed.get("required_skills"))
+        ]
+
     async def parse_job_description(self, raw_text: str) -> JobProfileExtraction:
         start = perf_counter()
         def _fallback_job_title(text: str) -> str:
@@ -965,7 +1073,7 @@ class LLMService:
                     "job_profile_extraction",
                 ),
                 user_content=raw_text,
-                num_predict=3200,
+                num_predict=self.JOB_PROFILE_OUTPUT_TOKEN_LIMIT,
                 required_keys=(
                     "title",
                     "required_skills",
@@ -993,7 +1101,7 @@ class LLMService:
                         "job_profile_extraction_lightweight",
                     ),
                     user_content=raw_text,
-                    num_predict=1500,
+                    num_predict=self.JOB_PROFILE_LIGHTWEIGHT_OUTPUT_TOKEN_LIMIT,
                     required_keys=("title", "required_skills"),
                     call_context="job-parser",
                     preferred_keys=("title", "company", "location", "required_skills", "required_languages"),
@@ -1026,10 +1134,13 @@ class LLMService:
                 }
             except Exception as fallback_exc:
                 logger.warning(
-                    "parse_job_description: lightweight fallback also failed, using text-derived minimal profile: %s",
+                    "parse_job_description: lightweight fallback also failed: %s",
                     fallback_exc,
                 )
-                parsed = minimal_profile
+                raise RuntimeError(
+                    "Die KI lieferte auch nach einem vereinfachten zweiten Versuch kein gültiges Stellenprofil. "
+                    "Es wurde kein leeres Stellenprofil gespeichert."
+                ) from fallback_exc
 
         if not isinstance(parsed, dict):
             logger.warning(
@@ -1061,13 +1172,76 @@ class LLMService:
         self._record_parse_latency("job", elapsed_ms)
         return result
 
+    @staticmethod
+    def _embedding_payload_text(payload: dict[str, Any], *, compact_profile: bool) -> str:
+        if not compact_profile:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+
+        def item_names(field: str) -> list[str]:
+            items = payload.get(field)
+            if isinstance(items, str):
+                items = re.split(r"[,;\n]", items)
+            if not isinstance(items, list):
+                return []
+
+            names: list[str] = []
+            for item in items[:12]:
+                if isinstance(item, str):
+                    name = item
+                elif isinstance(item, dict):
+                    name = item.get("name") or item.get("skill") or item.get("text")
+                    if not name:
+                        name = " ".join(
+                            str(item.get(key) or "")
+                            for key in ("level", "field_of_study")
+                        )
+                else:
+                    continue
+                normalized = " ".join(str(name).split()).strip()
+                if normalized:
+                    names.append(normalized[:40])
+            return names
+
+        if "required_skills" in payload:
+            fields = (
+                ("Role", payload.get("title")),
+                ("Location", payload.get("location")),
+                ("Type", payload.get("employment_type")),
+                ("Skills", ", ".join(item_names("required_skills"))),
+                ("Languages", ", ".join(item_names("required_languages"))),
+                ("Education", ", ".join(item_names("required_degrees"))),
+                ("Industries", ", ".join(item_names("industries"))),
+            )
+        elif "skills" in payload:
+            fields = (
+                ("Role", payload.get("current_position")),
+                ("Preferred roles", ", ".join(item_names("preferred_roles"))),
+                ("Location", payload.get("location")),
+                ("Experience years", payload.get("experience_years")),
+                ("Skills", ", ".join(item_names("skills"))),
+                ("Languages", ", ".join(item_names("languages"))),
+                ("Education", ", ".join(item_names("educations"))),
+                ("Industries", ", ".join(item_names("industries"))),
+            )
+        else:
+            return json.dumps(payload, sort_keys=True, ensure_ascii=True)
+
+        parts = [
+            f"{label}: {' '.join(str(value).split()).strip()}"
+            for label, value in fields
+            if value is not None and str(value).strip()
+        ]
+        return " | ".join(parts)[:255]
+
     async def create_embedding(self, payload: dict[str, Any], *, allow_fallback: bool = True) -> list[float]:
-        payload_text = json.dumps(payload, sort_keys=True, ensure_ascii=True)
         embedding_config = await self._resolve_embedding_config()
         provider = embedding_config.provider
         base_url = embedding_config.base_url or self.base_url
         embedding_model = embedding_config.model or self.embedding_model
         api_key = embedding_config.api_key if embedding_config.api_key is not None else self.api_key
+        normalized_embedding_model = re.sub(r"[^a-z0-9]", "", embedding_model.casefold())
+        compact_profile = "minilm" in normalized_embedding_model and "l12" in normalized_embedding_model
+        payload_text = self._embedding_payload_text(payload, compact_profile=compact_profile)
         logger.info(
             "embedding_call provider=%s model=%s allow_fallback=%s api_key_configured=%s payload_keys=%s entity=%s name=%s",
             provider,
@@ -1078,21 +1252,30 @@ class LLMService:
             payload.get("entity"),
             payload.get("name"),
         )
+        can_fallback = not self._matching_frozen and (allow_fallback or provider == "ollama")
         max_attempts = 3
         auth_refresh_attempted = False
         for attempt in range(1, max_attempts + 1):
             try:
-                if provider == "openrouter":
-                    response = await self.client.post(
-                        f"{base_url}/embeddings",
-                        headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
-                        json={"model": embedding_model, "input": payload_text},
-                    )
-                else:
-                    response = await self.client.post(
+                async def send_request() -> httpx.Response:
+                    if self.before_model_call is not None:
+                        await self.before_model_call()
+                    if provider == "openrouter":
+                        return await self.client.post(
+                            f"{_openai_api_base_url(base_url)}/embeddings",
+                            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
+                            json={"model": embedding_model, "input": payload_text},
+                        )
+                    return await self.client.post(
                         f"{base_url}/api/embeddings",
                         json={"model": embedding_model, "prompt": payload_text},
                     )
+
+                if provider == "openrouter" and urlsplit(base_url).hostname == "api.infomaniak.com":
+                    async with self._infomaniak_embedding_semaphore:
+                        response = await send_request()
+                else:
+                    response = await send_request()
                 response.raise_for_status()
                 data = response.json()
                 embedding = data.get("embedding")
@@ -1123,9 +1306,16 @@ class LLMService:
                             bool(api_key),
                         )
                         continue
-                should_retry = status_code in {429, 500, 502, 503, 504} and attempt < max_attempts
+                should_retry = attempt < max_attempts and (
+                    status_code == 429
+                    or (not self._matching_frozen and status_code in {500, 502, 503, 504})
+                )
                 if should_retry:
-                    delay_seconds = 0.75 * attempt
+                    retry_after = exc.response.headers.get("Retry-After")
+                    try:
+                        delay_seconds = max(0.0, float(retry_after)) if retry_after is not None else 0.75 * attempt
+                    except ValueError:
+                        delay_seconds = 0.75 * attempt
                     logger.warning(
                         "embedding_retry provider=%s model=%s attempt=%s/%s status=%s delay=%.2fs",
                         provider,
@@ -1137,7 +1327,7 @@ class LLMService:
                     )
                     await asyncio.sleep(delay_seconds)
                     continue
-                if not allow_fallback and provider != "ollama":
+                if not can_fallback:
                     error_message = ""
                     try:
                         error_payload = exc.response.json()
@@ -1160,14 +1350,14 @@ class LLMService:
                 logger.warning("embedding_fallback provider=%s model=%s: %s", provider, embedding_model, exc)
                 return self._deterministic_fallback_embedding(payload_text)
             except Exception as exc:
-                if not allow_fallback and provider != "ollama":
+                if not can_fallback:
                     raise RuntimeError(
                         f"Embedding generation failed for provider={provider}, model={embedding_model}"
                     ) from exc
                 logger.warning("embedding_fallback provider=%s model=%s: %s", provider, embedding_model, exc)
                 return self._deterministic_fallback_embedding(payload_text)
 
-        if not allow_fallback and provider != "ollama":
+        if not can_fallback:
             raise RuntimeError(
                 f"Embedding generation returned no vector for provider={provider}, model={embedding_model}"
             )
@@ -1178,18 +1368,8 @@ class LLMService:
         job_profile: dict[str, Any],
         candidates: list[dict[str, Any]],
     ) -> LLMRerankResponse:
-        detailed_rerank_instruction = (
-            "Bewerte die Kandidatinnen und Kandidaten relativ zueinander und erkläre die Rangfolge nachvollziehbar. "
-            "Die Antwort muss für jedes Objekt candidate_id, score, explanation, strengths und weaknesses enthalten. "
-            "strengths und weaknesses müssen jeweils Arrays mit 3 bis 5 prägnanten, aber inhaltlich konkreten Punkten sein. "
-            "Jeder Punkt soll eine echte fachliche oder fachnahe Aussage enthalten, keine generischen Floskeln. "
-            "Nenne pro Punkt nach Möglichkeit konkrete Skills, Erfahrungsaspekte, Rollenbezüge, Standort- oder Sprach-Aspekte. "
-            "Die explanation muss 2 bis 4 Sätze lang sein, das Gesamturteil enthalten und auf die wichtigsten Abwägungen eingehen. "
-            "Vermeide Wiederholungen zwischen strengths, weaknesses und explanation. "
-            "Wenn etwas nicht belegt ist, schreibe das explizit als Unsicherheit statt es zu erfinden."
-        )
         parsed = await self._generate_json(
-            system_prompt=f"{await self._resolve_prompt('matching_rerank')}\n\n{detailed_rerank_instruction}",
+            system_prompt=f"{await self._resolve_prompt('matching_rerank')}\n\n{self.RERANK_INSTRUCTION}",
             user_content=json.dumps(
                 {
                     "job_profile": job_profile,
@@ -1197,7 +1377,7 @@ class LLMService:
                 },
                 ensure_ascii=True,
             ),
-            num_predict=1400,
+            num_predict=self.RERANK_OUTPUT_TOKEN_LIMIT,
             required_keys=("ranked_candidates",),
             call_context="matching-rerank",
         )

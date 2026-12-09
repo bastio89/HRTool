@@ -3,9 +3,10 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const db = require('../database');
 const { logAudit } = require('./audit');
-const { loginRateLimiter } = require('../middleware/rateLimiter');
+const { loginRateLimiter, createRateLimiter } = require('../middleware/rateLimiter');
 
 const router = express.Router();
 
@@ -17,6 +18,31 @@ if (!process.env.JWT_SECRET) {
 }
 const JWT_SECRET = process.env.JWT_SECRET;
 const JWT_EXPIRES = '7d';
+const tokenLoginRateLimiter = createRateLimiter({
+  maxRequests: 60,
+  windowMs: 60000,
+  keyPrefix: 'token-login',
+});
+
+function hashLoginToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function newLoginToken() {
+  return `hrtool_${crypto.randomBytes(32).toString('hex')}`;
+}
+
+function loginResponse(user, loginTokenHash) {
+  const profile = { id: user.id, username: user.username, display_name: user.display_name, role: user.role };
+  return {
+    token: jwt.sign(
+      { ...profile, ...(loginTokenHash ? { login_token_hash: loginTokenHash } : {}) },
+      JWT_SECRET,
+      { expiresIn: JWT_EXPIRES },
+    ),
+    user: profile,
+  };
+}
 
 // Password complexity validator
 function validatePassword(password) {
@@ -65,19 +91,47 @@ router.post('/login', loginRateLimiter, (req, res) => {
       return res.status(401).json({ error: 'Ungültige Anmeldedaten' });
     }
 
-    const token = jwt.sign(
-      { id: user.id, username: user.username, role: user.role, display_name: user.display_name },
-      JWT_SECRET,
-      { expiresIn: JWT_EXPIRES }
-    );
-
-    res.json({
-      token,
-      user: { id: user.id, username: user.username, display_name: user.display_name, role: user.role }
-    });
+    res.json(loginResponse(user));
   } catch (error) {
     console.error('Login error:', error);
     res.status(500).json({ error: 'Fehler bei der Anmeldung' });
+  }
+});
+
+/**
+ * @swagger
+ * /auth/token-login:
+ *   post:
+ *     summary: Langlebigen Login-Token gegen eine Sitzung tauschen
+ *     tags: [Auth]
+ *     security: []
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required: [login_token]
+ *             properties:
+ *               login_token: { type: string }
+ *     responses:
+ *       200: { description: JWT Token + User-Daten }
+ *       401: { description: Login-Token ungültig oder widerrufen }
+ */
+router.post('/token-login', tokenLoginRateLimiter, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const loginToken = req.body?.login_token;
+  if (typeof loginToken !== 'string' || !/^hrtool_[a-f0-9]{64}$/.test(loginToken)) {
+    return res.status(401).json({ error: 'Login-Token ungültig oder widerrufen' });
+  }
+  try {
+    const hash = hashLoginToken(loginToken);
+    const user = db.prepare('SELECT id, username, display_name, role FROM users WHERE login_token_hash = ?').get(hash);
+    if (!user) return res.status(401).json({ error: 'Login-Token ungültig oder widerrufen' });
+    res.json(loginResponse(user, hash));
+  } catch (error) {
+    console.error('Token login error:', error);
+    res.status(500).json({ error: 'Fehler bei der Token-Anmeldung' });
   }
 });
 
@@ -112,7 +166,7 @@ router.get('/users', (req, res) => {
   if (!req.user || req.user.role !== 'admin') {
     return res.status(403).json({ error: 'Nur Admins dürfen Benutzer verwalten' });
   }
-  const users = db.prepare('SELECT id, username, display_name, role, created_at FROM users ORDER BY created_at DESC').all();
+  const users = db.prepare('SELECT id, username, display_name, role, created_at, (login_token_hash IS NOT NULL) AS has_login_token FROM users ORDER BY created_at DESC').all();
   // Include assigned job_ids for fachbereich users
   const getJobIds = db.prepare('SELECT job_id FROM user_job_access WHERE user_id = ?');
   const data = users.map(u => ({
@@ -136,7 +190,8 @@ router.get('/users', (req, res) => {
  *               username: { type: string }
  *               password: { type: string }
  *               display_name: { type: string }
- *               role: { type: string, enum: [admin, recruiter] }
+ *               role: { type: string, enum: [admin, recruiter, revisor, fachbereich] }
+ *               create_login_token: { type: boolean, default: false }
  *     responses:
  *       201: { description: Erstellter Benutzer }
  */
@@ -146,7 +201,10 @@ router.post('/users', (req, res) => {
   }
 
   try {
-    const { username, password, display_name, role } = req.body;
+    const { username, password, display_name, role, create_login_token } = req.body;
+    if (create_login_token !== undefined && typeof create_login_token !== 'boolean') {
+      return res.status(400).json({ error: 'create_login_token muss ein Boolean sein' });
+    }
     if (!username || !password || !display_name) {
       return res.status(400).json({ error: 'Benutzername, Passwort und Anzeigename erforderlich' });
     }
@@ -165,9 +223,10 @@ router.post('/users', (req, res) => {
     }
 
     const hash = bcrypt.hashSync(password, 10);
+    const loginToken = create_login_token ? newLoginToken() : null;
     const result = db.prepare(
-      'INSERT INTO users (username, password_hash, display_name, role) VALUES (?, ?, ?, ?)'
-    ).run(username, hash, display_name, role || 'recruiter');
+      'INSERT INTO users (username, password_hash, display_name, role, login_token_hash) VALUES (?, ?, ?, ?, ?)'
+    ).run(username, hash, display_name, role || 'recruiter', loginToken ? hashLoginToken(loginToken) : null);
 
     const userId = result.lastInsertRowid;
 
@@ -185,10 +244,81 @@ router.post('/users', (req, res) => {
       ? db.prepare('SELECT job_id FROM user_job_access WHERE user_id = ?').all(userId).map(r => r.job_id)
       : [];
     logAudit(req, 'benutzer-erstellt', 'User', user.id, user.display_name, { role: user.role });
-    res.status(201).json({ ...user, job_ids: assignedJobIds });
+    if (loginToken) {
+      res.set('Cache-Control', 'no-store');
+      logAudit(req, 'login-token-erstellt', 'User', user.id, user.display_name);
+    }
+    res.status(201).json({
+      ...user, job_ids: assignedJobIds, has_login_token: !!loginToken,
+      ...(loginToken ? { login_token: loginToken } : {}),
+    });
   } catch (error) {
     console.error('Create user error:', error);
     res.status(500).json({ error: 'Fehler beim Anlegen des Benutzers' });
+  }
+});
+
+/**
+ * @swagger
+ * /auth/users/{id}/login-token:
+ *   post:
+ *     summary: Login-Token erstellen oder ersetzen (Admin, nur einmal angezeigt)
+ *     tags: [Auth]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Neuer unbefristeter login_token, bisheriger Token und dessen Sitzungen sind ungültig }
+ *       403: { description: Nur Admins }
+ *       404: { description: Benutzer nicht gefunden }
+ *   delete:
+ *     summary: Login-Token und daraus entstandene Sitzungen widerrufen (Admin)
+ *     tags: [Auth]
+ *     parameters:
+ *       - in: path
+ *         name: id
+ *         required: true
+ *         schema: { type: integer }
+ *     responses:
+ *       200: { description: Login-Token widerrufen }
+ *       403: { description: Nur Admins }
+ *       404: { description: Benutzer nicht gefunden }
+ */
+router.post('/users/:id/login-token', (req, res) => {
+  if (!req.user || req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Nur Admins dürfen Login-Tokens verwalten' });
+  }
+  res.set('Cache-Control', 'no-store');
+  try {
+    const loginToken = newLoginToken();
+    const user = db.prepare(
+      'UPDATE users SET login_token_hash = ? WHERE id = ? RETURNING id, display_name'
+    ).get(hashLoginToken(loginToken), req.params.id);
+    if (!user) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
+    logAudit(req, 'login-token-erstellt', 'User', user.id, user.display_name);
+    res.json({ login_token: loginToken, has_login_token: true });
+  } catch (error) {
+    console.error('Create login token error:', error);
+    res.status(500).json({ error: 'Fehler beim Erstellen des Login-Tokens' });
+  }
+});
+
+router.delete('/users/:id/login-token', (req, res) => {
+  if (!req.user || req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Nur Admins dürfen Login-Tokens verwalten' });
+  }
+  try {
+    const user = db.prepare(
+      'UPDATE users SET login_token_hash = NULL WHERE id = ? RETURNING id, display_name'
+    ).get(req.params.id);
+    if (!user) return res.status(404).json({ error: 'Benutzer nicht gefunden' });
+    logAudit(req, 'login-token-widerrufen', 'User', user.id, user.display_name);
+    res.json({ message: 'Login-Token widerrufen', has_login_token: false });
+  } catch (error) {
+    console.error('Revoke login token error:', error);
+    res.status(500).json({ error: 'Fehler beim Widerrufen des Login-Tokens' });
   }
 });
 

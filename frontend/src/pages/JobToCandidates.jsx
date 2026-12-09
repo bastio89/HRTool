@@ -15,7 +15,7 @@ export default function JobToCandidates() {
   const { t } = useI18n()
   const initialJobIds = location.state?.jobIds || null
   const initialCandidateIds = location.state?.candidateIds || null
-  const [jobMode, setJobMode] = useState(() => initialJobIds?.length || initialCandidateIds?.length ? 'existing' : 'manual') // 'manual' | 'existing'
+  const [jobMode, setJobMode] = useState('existing')
   const [jobTitle, setJobTitle] = useState('')
   const [jobDescription, setJobDescription] = useState('')
   const [candidates, setCandidates] = useState([])
@@ -30,7 +30,6 @@ export default function JobToCandidates() {
   const [jobSearch, setJobSearch] = useState('')
   const [pipelineCandidateIds, setPipelineCandidateIds] = useState([])
   const [pipelineLoading, setPipelineLoading] = useState(false)
-  const [vectorEngine, setVectorEngine] = useState('python')
   const [weights, setWeights] = useState({
     skills: 0, experience: 0, education: 0, location: 0, languages: 0,
     salary: 0, availability: 0, certificates: 0, cultural_fit: 0, mobility: 0
@@ -147,7 +146,7 @@ export default function JobToCandidates() {
           mode: 'vector',
           sourceJobDescription: jobDescription,
           sourceLabel: selectedJob?.title || jobTitle || 'Ausgewählte Stelle',
-          engine: vectorEngine,
+          engine: 'neo4j',
         }))
 
         navigate('/matching/results/selected', {
@@ -155,7 +154,7 @@ export default function JobToCandidates() {
             pairs: batchPairs,
             mode: 'vector',
             sourceJobDescription: jobDescription,
-            engine: vectorEngine,
+            engine: 'neo4j',
           },
         })
       } catch (err) {
@@ -177,7 +176,7 @@ export default function JobToCandidates() {
     setError('')
     setMatching(true)
     try {
-      const result = await matchingApi.run(jobDescription, jobTitle, selectedIds, weights, selectedJobId || null)
+      const result = await matchingApi.run({ jobId: selectedJobId, candidateIds: selectedIds, weights })
       navigate(`/matching/results/${result.id}`)
     } catch (err) {
       setError(err.message)
@@ -215,7 +214,8 @@ export default function JobToCandidates() {
             <div className="flex gap-3 mb-10 p-1.5 bg-[#f5f5f7] dark:bg-[#2c2c2e] rounded-[20px] w-fit">
               <button
                 type="button"
-                onClick={() => handleModeSwitch('manual')}
+                disabled
+                title={t('matching.stored_selection_required')}
                 className={`flex items-center gap-2.5 px-6 py-3 rounded-[16px] text-[15px] font-semibold transition cursor-pointer ${
                   jobMode === 'manual' ? 'bg-white dark:bg-[#1c1c1e] text-black dark:text-white shadow-sm' : 'text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white'
                 }`}
@@ -258,36 +258,6 @@ export default function JobToCandidates() {
                     )}
                   </p>
                 )}
-              </div>
-            )}
-
-            {jobMode === 'existing' && (
-              <div className="mb-8 p-4 rounded-[20px] bg-[#f5f5f7] dark:bg-[#2c2c2e]">
-                <p className="text-[14px] font-semibold text-black dark:text-white mb-3">{t('matching.vector_engine')}</p>
-                <div className="flex gap-3">
-                  <button
-                    type="button"
-                    onClick={() => setVectorEngine('python')}
-                    className={`px-4 py-2 rounded-[14px] text-[14px] font-semibold transition ${
-                      vectorEngine === 'python'
-                        ? 'bg-white dark:bg-[#1c1c1e] text-black dark:text-white shadow-sm'
-                        : 'text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white'
-                    }`}
-                  >
-                    {t('matching.vector_python')}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setVectorEngine('neo4j')}
-                    className={`px-4 py-2 rounded-[14px] text-[14px] font-semibold transition ${
-                      vectorEngine === 'neo4j'
-                        ? 'bg-white dark:bg-[#1c1c1e] text-black dark:text-white shadow-sm'
-                        : 'text-gray-500 dark:text-gray-400 hover:text-black dark:hover:text-white'
-                    }`}
-                  >
-                    {t('matching.vector_neo4j')}
-                  </button>
-                </div>
               </div>
             )}
 

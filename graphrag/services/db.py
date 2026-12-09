@@ -10,10 +10,14 @@ from models import (
     CandidateProfileExtraction,
     JobProfileExtraction,
     JobCandidateMatch,
+    MatchingCandidateInput,
+    MatchingJobInput,
     Stage1Candidate,
     Stage2Candidate,
 )
+from services.esco_catalog import normalize_alias
 from services.postgres_store import PostgresStore
+from services.matching_orchestrator import MatchingOrchestrator, normalize_skill_entries
 
 
 class Neo4jService:
@@ -28,6 +32,157 @@ class Neo4jService:
 
     async def close(self) -> None:
         await self.driver.close()
+
+    async def upsert_esco_concepts(self, concepts: list[dict[str, Any]]) -> None:
+        if not concepts:
+            return
+
+        normalized_concepts = [
+            {
+                **concept,
+                "normalized_preferred_label": normalize_alias(str(concept["preferred_label"])),
+                "normalized_aliases": sorted(
+                    {
+                        normalize_alias(alias)
+                        for alias in concept.get("aliases", [])
+                        if isinstance(alias, str) and normalize_alias(alias)
+                    }
+                ),
+            }
+            for concept in concepts
+        ]
+        query = """
+        UNWIND $concepts AS concept
+        MERGE (canonical:ESCOConcept {uri: concept.uri})
+        SET canonical.preferredLabel = concept.preferred_label,
+            canonical.normalizedPreferredLabel = concept.normalized_preferred_label,
+            canonical.normalizedAliases = concept.normalized_aliases,
+            canonical.aliases = coalesce(concept.aliases, []),
+            canonical.description = concept.description,
+            canonical.release = concept.release
+        WITH canonical, concept, [concept.preferred_label] + coalesce(concept.aliases, []) AS labels
+        UNWIND labels AS label
+        WITH canonical, toLower(trim(label)) AS normalized_label
+        WHERE normalized_label <> ''
+        MATCH (skill:Skill {name: normalized_label})
+        MERGE (skill)-[:CANONICALIZES_TO]->(canonical)
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, concepts=normalized_concepts)
+            await result.consume()
+
+    async def get_esco_concepts_for_aliases(self, aliases: list[str]) -> list[dict[str, Any]]:
+        normalized_aliases = sorted({normalize_alias(alias) for alias in aliases if normalize_alias(alias)})
+        if not normalized_aliases:
+            return []
+
+        query = """
+        MATCH (concept:ESCOConcept)
+        WHERE concept.normalizedPreferredLabel IN $aliases
+           OR any(alias IN coalesce(concept.normalizedAliases, []) WHERE alias IN $aliases)
+           OR any(alias IN coalesce(concept.aliases, []) WHERE toLower(trim(alias)) IN $aliases)
+        RETURN DISTINCT concept.uri AS uri,
+                        concept.preferredLabel AS preferred_label,
+                        concept.aliases AS aliases,
+                        concept.description AS description,
+                        concept.release AS release
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, aliases=normalized_aliases)
+            rows = await result.data()
+        return [dict(row) for row in rows]
+
+    async def get_skill_embeddings(
+        self,
+        skill_names: list[str],
+        config_key: str,
+    ) -> dict[str, list[float]]:
+        if not skill_names:
+            return {}
+        query = """
+        UNWIND $skill_names AS skill_name
+        MATCH (s:Skill {name: toLower(skill_name)})
+        WHERE s.embedding IS NOT NULL AND s.embeddingConfigKey = $config_key
+        RETURN toLower(skill_name) AS name, s.embedding AS embedding
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, skill_names=skill_names, config_key=config_key)
+            rows = await result.data()
+        return {
+            str(row["name"]): [float(value) for value in row["embedding"]]
+            for row in rows
+            if row.get("embedding") is not None
+        }
+
+    async def store_skill_embeddings(
+        self,
+        skill_embeddings: dict[str, list[float]],
+        config_key: str,
+    ) -> None:
+        if not skill_embeddings:
+            return
+        rows = [
+            {"name": name, "embedding": embedding}
+            for name, embedding in skill_embeddings.items()
+        ]
+        query = """
+        UNWIND $rows AS row
+        MERGE (s:Skill {name: toLower(row.name)})
+        SET s.embedding = row.embedding,
+            s.embeddingConfigKey = $config_key
+        """
+        async with self.driver.session() as session:
+            result = await session.run(query, rows=rows, config_key=config_key)
+            await result.consume()
+
+    async def compare_skill_vectors(
+        self,
+        need_skill_names: list[str],
+        candidate_skill_names: list[str],
+    ) -> dict[tuple[str, str], float]:
+        if not need_skill_names or not candidate_skill_names:
+            return {}
+        query = """
+        UNWIND $need_skill_names AS need_name
+        UNWIND $candidate_skill_names AS candidate_name
+        MATCH (need:Skill {name: toLower(need_name)})
+        MATCH (candidate:Skill {name: toLower(candidate_name)})
+        WHERE need.embedding IS NOT NULL AND candidate.embedding IS NOT NULL
+          AND size(need.embedding) = size(candidate.embedding)
+        WITH need_name, candidate_name,
+             need.embedding AS left_vector,
+             candidate.embedding AS right_vector
+        WITH need_name, candidate_name,
+             reduce(dot = 0.0, index IN range(0, size(left_vector) - 1) |
+                 dot + left_vector[index] * right_vector[index]
+             ) AS dot_product,
+             sqrt(reduce(norm = 0.0, value IN left_vector | norm + value * value)) AS left_norm,
+             sqrt(reduce(norm = 0.0, value IN right_vector | norm + value * value)) AS right_norm
+        WITH need_name, candidate_name,
+             CASE
+                 WHEN left_norm = 0.0 OR right_norm = 0.0 THEN 0.0
+                 ELSE dot_product / (left_norm * right_norm)
+             END AS cosine
+        RETURN toLower(need_name) AS need_name,
+               toLower(candidate_name) AS candidate_name,
+               CASE
+                   WHEN cosine < 0.0 THEN 0.0
+                   WHEN cosine > 1.0 THEN 1.0
+                   ELSE cosine
+               END AS similarity
+        """
+        async with self.driver.session() as session:
+            result = await session.run(
+                query,
+                need_skill_names=need_skill_names,
+                candidate_skill_names=candidate_skill_names,
+            )
+            rows = await result.data()
+        return {
+            (str(row["need_name"]), str(row["candidate_name"])): float(row["similarity"])
+            for row in rows
+            if row.get("similarity") is not None
+        }
 
     async def delete_candidate(
         self,
@@ -428,8 +583,8 @@ class Neo4jService:
         WHERE toLower(coalesce(j.title, '')) = toLower($job_name)
         RETURN j.id AS id,
                j.title AS title,
-               j.department AS department,
                j.company AS company,
+               j.department AS department,
                j.location AS location,
                j.employmentType AS employment_type
         LIMIT 1
@@ -460,9 +615,11 @@ class Neo4jService:
            OPTIONAL MATCH (j)-[req:REQUIRES_SKILL|NEED_SKILL]->(s:Skill)
         RETURN j.id AS id,
                j.title AS title,
+               j.company AS company,
+               j.department AS department,
                j.location AS location,
                j.employmentType AS employment_type,
-               collect(DISTINCT {name: toLower(s.name), category: coalesce(s.category, 'HardSkill'), priority: coalesce(req.priority, 'Mandatory'), embedding: s.embedding}) AS required_skills
+               [skill IN collect(DISTINCT {name: toLower(s.name), category: coalesce(s.category, 'HardSkill'), priority: coalesce(req.priority, 'Mandatory'), embedding: s.embedding}) WHERE skill.name IS NOT NULL] AS required_skills
         ORDER BY toLower(coalesce(j.title, '')), j.id
         """
         # Mit IDs wird nur per ID gesucht: ein Rueckfall auf den Titel trifft
@@ -492,11 +649,14 @@ class Neo4jService:
         MATCH (c:Candidate)
         WHERE toString(c.id) IN $candidate_ids
         OPTIONAL MATCH (c)-[:HAS_SKILL]->(s:Skill)
+        OPTIONAL MATCH (c)-[:PREFERS_ROLE]->(r:Role)
         RETURN c.id AS id,
                c.name AS name,
                c.location AS location,
                c.experience AS experience,
-             collect(DISTINCT {name: toLower(s.name), category: coalesce(s.category, 'HardSkill'), embedding: s.embedding}) AS has_skill,
+               c.experience_years AS experience_years,
+               collect(DISTINCT r.name) AS preferred_roles,
+             [skill IN collect(DISTINCT {name: toLower(s.name), category: coalesce(s.category, 'HardSkill'), embedding: s.embedding}) WHERE skill.name IS NOT NULL] AS has_skill,
                collect(DISTINCT toLower(s.name)) AS skills
         ORDER BY toLower(coalesce(c.name, '')), c.id
         """
@@ -517,11 +677,77 @@ class Neo4jService:
                 fallback_rows.extend(await result.data())
         return fallback_rows
 
+    async def get_skill_matching_inputs(
+        self,
+        *,
+        job_ids: Iterable[str] | None = None,
+        candidate_ids: Iterable[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        async def ids_for(label: str, selected: Iterable[str] | None) -> list[str]:
+            if selected is not None:
+                return [str(value) for value in selected]
+            async with self.driver.session() as session:
+                result = await session.run(f"MATCH (n:{label}) RETURN n.id AS id ORDER BY n.id")
+                return [str(row["id"]) for row in await result.data()]
+
+        jobs = await self.get_jobs_for_vectormatch(await ids_for("Job", job_ids))
+        candidates = await self.get_candidates_for_vectormatch(await ids_for("Candidate", candidate_ids))
+        return jobs, candidates
+
     async def get_top_job_matches_for_candidate(
         self,
         candidate_id: str,
         limit: int = 10,
+        *,
+        orchestrator: MatchingOrchestrator,
+        model: str,
     ) -> list[CandidateJobMatch]:
+        """Deprecated facade: inject MatchingOrchestrator for central persisted skill matching."""
+        if limit < 1:
+            raise ValueError("Match limit must be positive.")
+        rows, jobs, candidates = await self._central_skill_matches(
+            candidate_ids=[candidate_id], orchestrator=orchestrator, model=model,
+        )
+        return [
+            CandidateJobMatch(
+                job_id=row["jobId"], title=row["jobTitle"],
+                **{key: jobs[row["jobId"]].get(key) for key in ("department", "company", "location")},
+                **self._skill_match_details(row, jobs[row["jobId"]], candidates[row["candidateId"]]),
+            )
+            for row in rows[:limit]
+        ]
+
+    @staticmethod
+    def _skill_match_details(row: dict[str, Any], job: dict[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+        covered = [match for match in row["matchedSkills"] if match["covered"]]
+        return {
+            "method": "vector", "qualified": row["qualified"], "skill_similarity": row["score"] / 100,
+            "shared_skills": [match["need_skill"] for match in covered if match["need_skill"].casefold() == (match["has_skill"] or "").casefold()],
+            "similar_skills": [match["need_skill"] for match in covered if match["need_skill"].casefold() != (match["has_skill"] or "").casefold()],
+            "job_skills": [skill.name for skill in normalize_skill_entries(job.get("required_skills"))],
+            "candidate_skills": [skill.name for skill in normalize_skill_entries(
+                candidate.get("has_skill") if candidate.get("has_skill") is not None else candidate.get("skills"), required=False,
+            )],
+        }
+
+    async def _central_skill_matches(
+        self, *, orchestrator: MatchingOrchestrator, model: str,
+        job_ids: list[str] | None = None, candidate_ids: list[str] | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        jobs, candidates = await self.get_skill_matching_inputs(job_ids=job_ids, candidate_ids=candidate_ids)
+        if (job_ids is not None and not jobs) or (candidate_ids is not None and not candidates):
+            raise ValueError("Ausgewaehlte Matching-Entitaet fehlt im Graph.")
+        rows, _matched_at = await orchestrator.match_skill_matrix(
+            [MatchingJobInput.model_validate(job) for job in jobs],
+            [MatchingCandidateInput.model_validate(candidate) for candidate in candidates],
+            model=model,
+        )
+        return rows, {str(job["id"]): job for job in jobs}, {str(candidate["id"]): candidate for candidate in candidates}
+
+    async def _deprecated_top_job_matches_by_overlap(
+        self, candidate_id: str, limit: int = 10,
+    ) -> list[CandidateJobMatch]:
+        """Deprecated reference only; use get_top_job_matches_for_candidate with an orchestrator."""
         query = """
         MATCH (c:Candidate {id: $candidate_id})
         OPTIONAL MATCH (c)-[:HAS_SKILL]->(cs:Skill)
@@ -600,7 +826,29 @@ class Neo4jService:
         self,
         job_id: str,
         limit: int = 10,
+        *,
+        orchestrator: MatchingOrchestrator,
+        model: str,
     ) -> list[JobCandidateMatch]:
+        """Deprecated facade: inject MatchingOrchestrator for central persisted skill matching."""
+        if limit < 1:
+            raise ValueError("Match limit must be positive.")
+        rows, jobs, candidates = await self._central_skill_matches(
+            job_ids=[job_id], orchestrator=orchestrator, model=model,
+        )
+        return [
+            JobCandidateMatch(
+                candidate_id=row["candidateId"], name=row["candidateName"],
+                **{key: candidates[row["candidateId"]].get(key) for key in ("location", "experience_years")},
+                **self._skill_match_details(row, jobs[row["jobId"]], candidates[row["candidateId"]]),
+            )
+            for row in rows[:limit]
+        ]
+
+    async def _deprecated_top_candidates_by_overlap(
+        self, job_id: str, limit: int = 10,
+    ) -> list[JobCandidateMatch]:
+        """Deprecated reference only; use get_top_candidate_matches_for_job with an orchestrator."""
         query = """
         MATCH (j:Job {id: $job_id})
         OPTIONAL MATCH (j)-[:REQUIRES_SKILL]->(js:Skill)
@@ -798,12 +1046,14 @@ class Neo4jService:
         job_ids: Iterable[str],
         candidate_ids: Iterable[str],
     ) -> list[dict[str, Any]]:
+        """Deprecated reference; load raw skills and call MatchingOrchestrator.match_skill_matrix."""
         normalized_job_ids = [str(job_id) for job_id in job_ids if str(job_id).strip()]
         normalized_candidate_ids = [str(candidate_id) for candidate_id in candidate_ids if str(candidate_id).strip()]
         if not normalized_job_ids or not normalized_candidate_ids:
             return []
 
         def _best_match_list(category: str | None) -> str:
+            """Deprecated Cypher scorer; SkillMatchingService supplies the full pair matrix."""
             if category is None:
                 job_filter = "true"
                 candidate_filter = "true"
@@ -826,6 +1076,7 @@ class Neo4jService:
             """
 
         def _priority_weight_expression(alias: str) -> str:
+            """Deprecated Cypher weights; SkillMatchingService owns priorities and gates."""
             return (
                 f"CASE WHEN toLower(replace(replace(coalesce({alias}.priority, 'Mandatory'), '-', '_'), ' ', '_')) = 'mandatory' "
                 "THEN 2.0 ELSE 1.0 END"
@@ -1037,6 +1288,7 @@ class Neo4jService:
         job_id: str,
         limit: int = 100,
     ) -> list[Stage1Candidate]:
+        """Deprecated prefilter; get_skill_matching_inputs loads candidates without skill filtering."""
         query = """
         MATCH (j:Job {id: $job_id})
         OPTIONAL MATCH (j)-[req:REQUIRES_SKILL]->(ms:Skill)
@@ -1071,6 +1323,7 @@ class Neo4jService:
         candidate_ids: Iterable[str],
         limit: int = 10,
     ) -> list[Stage2Candidate]:
+        """Deprecated hybrid ranking; use MatchingOrchestrator.match_skill_matrix before Top-N."""
         candidate_ids = list(candidate_ids)
         if not candidate_ids:
             return []
@@ -1146,6 +1399,7 @@ class Neo4jService:
 
     @staticmethod
     def _jaccard_similarity(a: list[str], b: list[str]) -> float:
+        """Deprecated reference; use directed coverage from SkillMatchingService."""
         left = set(a)
         right = set(b)
         union = left | right
@@ -1155,6 +1409,7 @@ class Neo4jService:
 
     @staticmethod
     def _score_from_matched_skills(matched_skills: list[dict[str, Any]], category: str | None = None) -> int:
+        """Deprecated regression reference; use SkillMatchingService category assessments."""
         relevant = [
             pair
             for pair in matched_skills

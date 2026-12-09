@@ -16,7 +16,6 @@ def make_llm_service() -> LLMService:
     prompt_service = AsyncMock()
     prompt_service.get_prompt.side_effect = lambda key, variables=None: {
         "candidate_profile_extraction": "Prompt candidate_profile_extraction",
-        "candidate_name_extraction": "Prompt candidate_name_extraction",
         "job_profile_extraction": "Prompt job_profile_extraction",
         "job_profile_extraction_lightweight": "Prompt job_profile_extraction_lightweight",
         "json_only_response_instruction": "Antworte ausschließlich mit gültigem JSON und ohne Markdown oder zusätzlichen Text. Wandle die Eingabe in eine strukturierte JSON-Antwort um.",
@@ -137,21 +136,23 @@ async def test_parse_candidate_cv_recovers_work_history_from_text_when_llm_retur
 
 
 @pytest.mark.anyio
-async def test_parse_job_description_falls_back_when_ai_returns_non_json() -> None:
+async def test_parse_job_description_does_not_return_empty_profile_when_both_attempts_fail() -> None:
     service = make_llm_service()
+    token_limits = []
 
     async def fake_generate_json(*args, **kwargs):
-        return "unexpected plain text response"
+        token_limits.append(kwargs["num_predict"])
+        raise ValueError("provider returned no usable JSON response")
 
     service._generate_json = fake_generate_json  # type: ignore[method-assign]
 
     try:
-        profile = await service.parse_job_description("Senior Backend Engineer with Node.js and SQL")
+        with pytest.raises(RuntimeError, match="kein gültiges Stellenprofil"):
+            await service.parse_job_description("Senior Backend Engineer with Node.js and SQL")
     finally:
         await service.close()
 
-    assert profile.title == "Senior Backend Engineer"
-    assert profile.required_skills == []
+    assert token_limits == [8192, 4096]
 
 
 @pytest.mark.anyio

@@ -15,14 +15,21 @@ from services.db import Neo4jService
 
 
 class _FakeResult:
+    def __init__(self, rows: list[dict] | None = None) -> None:
+        self.rows = rows or []
+
     async def consume(self) -> None:
         return None
+
+    async def data(self) -> list[dict]:
+        return self.rows
 
 
 class _FakeSession:
     def __init__(self) -> None:
         self.last_query: str | None = None
         self.last_params: dict | None = None
+        self.rows: list[dict] = []
 
     async def __aenter__(self) -> _FakeSession:
         return self
@@ -33,7 +40,7 @@ class _FakeSession:
     async def run(self, query: str, **params):
         self.last_query = query
         self.last_params = params
-        return _FakeResult()
+        return _FakeResult(self.rows)
 
 
 class _FakeDriver:
@@ -42,6 +49,49 @@ class _FakeDriver:
 
     def session(self) -> _FakeSession:
         return self._session
+
+
+@pytest.mark.anyio
+async def test_skill_vector_matrix_is_computed_by_cypher_and_returns_pairs() -> None:
+    fake_session = _FakeSession()
+    fake_session.rows = [
+        {"need_name": "python", "candidate_name": "sql", "similarity": 0.25},
+    ]
+    service = Neo4jService(uri="bolt://unused", user="neo4j", password="unused")
+    service.driver = _FakeDriver(fake_session)
+
+    matrix = await service.compare_skill_vectors(["Python"], ["SQL"])
+
+    assert matrix == {("python", "sql"): 0.25}
+    assert fake_session.last_query is not None
+    assert "reduce(dot = 0.0" in fake_session.last_query
+    assert "left_vector[index] * right_vector[index]" in fake_session.last_query
+    assert "vector.similarity.cosine" not in fake_session.last_query
+    assert fake_session.last_params == {
+        "need_skill_names": ["Python"],
+        "candidate_skill_names": ["SQL"],
+    }
+
+
+@pytest.mark.anyio
+async def test_skill_embeddings_are_read_and_written_with_config_fingerprint() -> None:
+    fake_session = _FakeSession()
+    fake_session.rows = [{"name": "python", "embedding": [0.1, 0.9]}]
+    service = Neo4jService(uri="bolt://unused", user="neo4j", password="unused")
+    service.driver = _FakeDriver(fake_session)
+
+    stored = await service.get_skill_embeddings(["python"], "config-hash")
+    assert stored == {"python": [0.1, 0.9]}
+    assert "s.embeddingConfigKey = $config_key" in (fake_session.last_query or "")
+    assert fake_session.last_params == {"skill_names": ["python"], "config_key": "config-hash"}
+
+    await service.store_skill_embeddings({"python": [0.1, 0.9]}, "config-hash")
+    assert fake_session.last_query is not None
+    assert "s.embeddingConfigKey = $config_key" in fake_session.last_query
+    assert fake_session.last_params == {
+        "rows": [{"name": "python", "embedding": [0.1, 0.9]}],
+        "config_key": "config-hash",
+    }
 
 
 @pytest.mark.anyio
@@ -73,7 +123,7 @@ async def test_upsert_job_writes_company_and_bridge_nodes() -> None:
     assert "j.recruiterCompany = $recruiter_company" in fake_session.last_query
     assert "j.employerCompany = $employer_company" in fake_session.last_query
     assert "j.employmentType = $employment_type" in fake_session.last_query
-    assert "ON CREATE SET s.embedding = $skill_embeddings[toLower(req.name)]" in fake_session.last_query
+    assert "SET s.embedding = coalesce($skill_embeddings[toLower(req.name)], s.embedding)" in fake_session.last_query
     assert "NEED_SKILL" in fake_session.last_query
     assert "rs.jobDescriptionEmbedding = $embedding" in fake_session.last_query
     assert "ns.jobDescriptionEmbedding = $embedding" in fake_session.last_query
@@ -178,7 +228,7 @@ async def test_upsert_candidate_writes_salary_and_bridge_nodes() -> None:
     assert "c.tags = $tags" in fake_session.last_query
     assert "c.notes = $notes" in fake_session.last_query
     assert "c.yearsOfExperience = $experience_years" in fake_session.last_query
-    assert "ON CREATE SET s.embedding = $skill_embeddings[toLower(skill.name)]" in fake_session.last_query
+    assert "SET s.embedding = coalesce($skill_embeddings[toLower(skill.name)], s.embedding)" in fake_session.last_query
     assert "HAS_LANGUAGE" in fake_session.last_query
     assert "SPEAKS" in fake_session.last_query
     assert "HAS_EDUCATION" in fake_session.last_query

@@ -8,7 +8,7 @@ const appRevision = typeof __APP_REVISION__ !== 'undefined' ? __APP_REVISION__ :
 
 export default function Login() {
   const fieldIdPrefix = useId()
-  const { login } = useAuth()
+  const { login, authError } = useAuth()
   const { t } = useI18n()
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
@@ -46,10 +46,10 @@ export default function Login() {
         {/* Login Card */}
         <div className="bg-white dark:bg-[#1c1c1e] rounded-[32px] p-10 shadow-[0_2px_20px_rgba(0,0,0,0.06)] border border-gray-200/60 dark:border-gray-700">
           <form onSubmit={handleSubmit} className="space-y-5">
-            {error && (
+            {(error || authError) && (
               <div className="flex items-center gap-3 bg-[#fff5f5] dark:bg-[#3a1c1c] text-[#ff3b30] text-[14px] font-medium px-5 py-3.5 rounded-2xl border border-red-100 dark:border-red-900">
                 <AlertCircle className="w-4 h-4 flex-shrink-0" />
-                {error}
+                {error || authError}
               </div>
             )}
 

@@ -1,9 +1,11 @@
 const jwt = require('jsonwebtoken');
 const { JWT_SECRET } = require('../routes/auth');
+const db = require('../database');
 
 // Routes that don't require authentication
 const PUBLIC_PATHS = [
   '/api/auth/login',
+  '/api/auth/token-login',
   '/api/health',
   '/api/docs',
   '/api/docs.json',
@@ -49,13 +51,27 @@ function authMiddleware(req, res, next) {
     return res.status(401).json({ error: 'Authentifizierung erforderlich' });
   }
 
+  let decoded;
   try {
-    const decoded = jwt.verify(tokenStr, JWT_SECRET);
-    req.user = decoded;
-    next();
+    decoded = jwt.verify(tokenStr, JWT_SECRET);
   } catch (err) {
     return res.status(401).json({ error: 'Token ungültig oder abgelaufen' });
   }
+  if (decoded.login_token_hash) {
+    try {
+      const user = db.prepare(
+        'SELECT id, username, display_name, role FROM users WHERE id = ? AND login_token_hash = ?'
+      ).get(decoded.id, decoded.login_token_hash);
+      if (!user) return res.status(401).json({ error: 'Login-Token ungültig oder widerrufen' });
+      req.user = user;
+    } catch (error) {
+      console.error('Login token validation error:', error);
+      return res.status(500).json({ error: 'Fehler beim Prüfen des Login-Tokens' });
+    }
+  } else {
+    req.user = decoded;
+  }
+  next();
 }
 
 module.exports = authMiddleware;

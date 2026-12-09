@@ -174,6 +174,8 @@ db.exec(`
 `);
 
 // Safe migrations for existing databases
+db.exec('ALTER TABLE users ADD COLUMN IF NOT EXISTS login_token_hash TEXT');
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_login_token_hash ON users(login_token_hash)');
 const migrations = [
   `ALTER TABLE candidates ADD COLUMN status TEXT DEFAULT 'Aktiv'`,
   `ALTER TABLE candidates ADD COLUMN tags TEXT`,
@@ -641,6 +643,7 @@ db.ensureIdentityDefaults();
 // Eindeutige Identitaet: Geburtsdatum, UUID und Eindeutigkeitsindizes fuer
 // Bewerber und Stellen (siehe src/identity.js).
 require('./identity').ensureIdentitySchema(db);
+require('./matchingImports').ensureMatchingImportSchema(db);
 
 // Stellen-URLs, die aeltere Importe nur im Text ("Quelle: ...") hatten.
 try {

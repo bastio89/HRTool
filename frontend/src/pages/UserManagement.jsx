@@ -2,7 +2,7 @@ import { useState, useEffect, useId } from 'react'
 import { useAuth } from '../AuthContext'
 import { useI18n } from '../I18nContext'
 import { authApi, jobsApi } from '../api'
-import { UserPlus, Trash2, Shield, User, AlertCircle, CheckCircle, Key, Lock, Database, Download, Eye, Briefcase } from 'lucide-react'
+import { UserPlus, Trash2, Shield, User, AlertCircle, CheckCircle, Key, Lock, Database, Download, Eye, Briefcase, Link, X } from 'lucide-react'
 import PasswordStrength, { isPasswordValid } from '../components/PasswordStrength'
 import { useToast } from '../components/Toast'
 import { useConfirm } from '../components/ConfirmDialog'
@@ -19,7 +19,9 @@ export default function UserManagement() {
   const [loading, setLoading] = useState(true)
   const [showForm, setShowForm] = useState(false)
   const createFormRef = useRevealOnOpen(showForm)
-  const [form, setForm] = useState({ username: '', password: '', display_name: '', role: 'recruiter' })
+  const [form, setForm] = useState({ username: '', password: '', display_name: '', role: 'recruiter', create_login_token: false })
+  const [loginLink, setLoginLink] = useState(null)
+  const [tokenBusy, setTokenBusy] = useState(false)
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [saving, setSaving] = useState(false)
@@ -31,6 +33,51 @@ export default function UserManagement() {
   const [backupLoading, setBackupLoading] = useState(false)
   const [jobs, setJobs] = useState([])
   const [selectedJobIds, setSelectedJobIds] = useState([])
+
+  const showLoginLink = (user, token) => {
+    const url = new URL('/login', window.location.origin)
+    url.hash = new URLSearchParams({ login_token: token }).toString()
+    setLoginLink({ userId: user.id, name: user.display_name, url: url.toString() })
+  }
+
+  const handleLoginToken = async (user, revoke = false) => {
+    if (user.has_login_token) {
+      const ok = await confirm({
+        title: t(revoke ? 'users.token_revoke' : 'users.token_replace'),
+        message: t('users.token_invalidate_confirm').replace('{name}', user.display_name),
+        confirmLabel: t(revoke ? 'users.token_revoke' : 'users.token_replace'),
+        tone: 'danger',
+      })
+      if (!ok) return
+    }
+    setTokenBusy(true)
+    setError('')
+    setSuccess('')
+    try {
+      if (revoke) {
+        await authApi.revokeLoginToken(user.id)
+        if (loginLink?.userId === user.id) setLoginLink(null)
+        setSuccess(t('users.token_revoked'))
+      } else {
+        const result = await authApi.createLoginToken(user.id)
+        showLoginLink(user, result.login_token)
+      }
+      await loadUsers()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setTokenBusy(false)
+    }
+  }
+
+  const copyLoginLink = async () => {
+    try {
+      await navigator.clipboard.writeText(loginLink.url)
+      toast.success(t('users.token_copied'))
+    } catch {
+      setError(t('users.token_copy_error'))
+    }
+  }
 
   const handleBackup = async () => {
     setBackupLoading(true)
@@ -91,10 +138,11 @@ export default function UserManagement() {
       const payload = form.role === 'fachbereich'
         ? { ...form, job_ids: selectedJobIds }
         : form
-      await authApi.createUser(payload)
+      const created = await authApi.createUser(payload)
+      if (created.login_token) showLoginLink(created, created.login_token)
       toast.success(t('users.user_created').replace('{name}', form.username))
       setSuccess(t('users.user_created').replace('{name}', form.username))
-      setForm({ username: '', password: '', display_name: '', role: 'recruiter' })
+      setForm({ username: '', password: '', display_name: '', role: 'recruiter', create_login_token: false })
       setSelectedJobIds([])
       setShowForm(false)
       loadUsers()
@@ -117,6 +165,7 @@ export default function UserManagement() {
     setSuccess('')
     try {
       await authApi.deleteUser(id)
+      if (loginLink?.userId === id) setLoginLink(null)
       toast.success(t('users.user_deleted').replace('{name}', username))
       setSuccess(t('users.user_deleted').replace('{name}', username))
       loadUsers()
@@ -230,6 +279,19 @@ export default function UserManagement() {
         </div>
       )}
 
+      {loginLink && (
+        <section className="rounded-2xl border border-blue-200 dark:border-blue-900 p-6 mb-6 space-y-3">
+          <h2 className="font-semibold dark:text-white">{t('users.token_link_for').replace('{name}', loginLink.name)}</h2>
+          <p className="text-sm text-gray-600 dark:text-gray-400">{t('users.token_warning')}</p>
+          <label htmlFor={`${fieldIdPrefix}-login-link`} className="block text-sm dark:text-white">{t('users.token_link')}</label>
+          <input id={`${fieldIdPrefix}-login-link`} readOnly value={loginLink.url} onFocus={e => e.target.select()} className="w-full p-3 rounded-xl border border-gray-200 dark:border-gray-700 dark:bg-[#1c1c1e] dark:text-white" />
+          <div className="flex gap-4">
+            <button type="button" onClick={copyLoginLink} className="px-4 py-2 bg-[#0071e3] text-white rounded-xl">{t('users.token_copy')}</button>
+            <button type="button" onClick={() => setLoginLink(null)} className="px-4 py-2 text-gray-600 dark:text-gray-400">{t('common.close')}</button>
+          </div>
+        </section>
+      )}
+
       {/* Create form */}
       {showForm && (
         <div ref={createFormRef} className="bg-[#f5f5f7] dark:bg-[#2c2c2e] rounded-[24px] p-8 mb-8 border border-gray-200/60 dark:border-gray-700/60">
@@ -283,6 +345,10 @@ export default function UserManagement() {
                 <option value="fachbereich">{t('users.role_fachbereich')}</option>
               </select>
             </div>
+            <label className="col-span-2 flex items-center gap-3 text-sm text-gray-700 dark:text-gray-300">
+              <input type="checkbox" checked={form.create_login_token} onChange={e => setForm({ ...form, create_login_token: e.target.checked })} />
+              {t('users.token_on_create')}
+            </label>
             {/* Job assignment for Fachbereich */}
             {form.role === 'fachbereich' && (
               <div className="col-span-2">
@@ -454,6 +520,28 @@ export default function UserManagement() {
                 </div>
               </div>
               <div className="flex items-center gap-4">
+                <button
+                  type="button"
+                  disabled={tokenBusy}
+                  onClick={() => handleLoginToken(u)}
+                  className="p-2.5 text-[#0071e3] hover:bg-blue-50 rounded-xl disabled:opacity-50"
+                  title={t(u.has_login_token ? 'users.token_replace' : 'users.token_create')}
+                  aria-label={`${t(u.has_login_token ? 'users.token_replace' : 'users.token_create')} (${u.username})`}
+                >
+                  <Link className="w-4 h-4" />
+                </button>
+                {u.has_login_token && (
+                  <button
+                    type="button"
+                    disabled={tokenBusy}
+                    onClick={() => handleLoginToken(u, true)}
+                    className="p-2.5 text-[#ff3b30] hover:bg-red-50 rounded-xl disabled:opacity-50"
+                    title={t('users.token_revoke')}
+                    aria-label={`${t('users.token_revoke')} (${u.username})`}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
                 <span className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full text-[13px] font-semibold ${
                   u.role === 'admin'
                     ? 'bg-purple-50 text-purple-600'

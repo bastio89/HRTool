@@ -259,6 +259,8 @@ export const authApi = {
   createUser: (data) =>
     request('/auth/users', { method: 'POST', body: JSON.stringify(data) }),
   deleteUser: (id) => request(`/auth/users/${id}`, { method: 'DELETE' }),
+  createLoginToken: (id) => request(`/auth/users/${id}/login-token`, { method: 'POST' }),
+  revokeLoginToken: (id) => request(`/auth/users/${id}/login-token`, { method: 'DELETE' }),
   resetPassword: (id, newPassword) =>
     request(`/auth/users/${id}/reset-password`, { method: 'PUT', body: JSON.stringify({ newPassword }) }),
   changePassword: (currentPassword, newPassword) =>

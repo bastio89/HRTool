@@ -107,6 +107,17 @@
 - **Rollensystem** — Admin- und Recruiter-Rollen mit unterschiedlichen Berechtigungen
 - **Audit-Trail** — Jede Aktion wird nachvollziehbar protokolliert (Wer, Was, Wann)
 - **Passwort-Management** — Eigenes Passwort ändern, Admin kann zurücksetzen
+- **Persönlicher Login-Link** — Admins können beim Anlegen optional einen unbefristeten Login-Token erstellen und ihn bei bestehenden Benutzern erstellen, ersetzen oder widerrufen.
+
+#### Passwortloser Start per Login-Link
+
+Unter **Administration → Benutzer** beim Anlegen „Unbefristeten Login-Link erstellen“ aktivieren oder beim gewünschten Benutzer das Link-Symbol wählen. Den anschließend einmalig sichtbaren Link kopieren und zum Starten der Webanwendung öffnen, z. B. `https://hrtool.example/login#login_token=<TOKEN>`. Benutzername und Passwort müssen dabei nicht eingegeben werden; der normale Passwort-Login bleibt verfügbar.
+
+Pro Benutzer ist ein Login-Token aktiv. Er bleibt bis zum Ersetzen, Widerrufen oder Löschen des Benutzers gültig, auch nach einem Passwortwechsel. Ersetzen und Widerrufen sperren auch alle über diesen Token angemeldeten Sitzungen ab ihrer nächsten API-Anfrage. Abmelden entfernt nur die lokale Sitzung, nicht den Login-Link.
+
+**Den Link wie ein Passwort behandeln und nur über HTTPS verwenden.** Jeder Besitzer erhält die Berechtigungen dieses Benutzers. Der Token steht im URL-Fragment (nicht in Query-Parametern), wird beim Start aus der Adresszeile entfernt und per `POST /api/auth/token-login` im JSON-Feld `login_token` gegen ein Sitzungs-JWT mit sieben Tagen Laufzeit getauscht. Für eine neue Sitzung den Link erneut öffnen. Der langlebige Token wird nicht im Browserspeicher, sondern serverseitig nur als SHA-256-Hash gespeichert; Backups trotzdem vertraulich behandeln. Fehler beim Token-Login werden auf der Login-Seite angezeigt.
+
+API für Admins: `POST /api/auth/users` akzeptiert optional `create_login_token: true`; `POST /api/auth/users/:id/login-token` erstellt oder ersetzt den Token und gibt ihn einmalig als `login_token` zurück; `DELETE /api/auth/users/:id/login-token` widerruft ihn. Die Benutzerliste enthält nur den Status `has_login_token`, niemals den Token oder seinen Hash.
 
 ### 🛡️ DSGVO-Konformität
 - **Konfigurierbare Löschfristen** — 1 bis 24 Monate Aufbewahrungsdauer

@@ -288,11 +288,13 @@ docker compose -p hrtool-zweit --env-file .env.zweit \
 
 ## 🚚 CI/CD
 
-Die automatisierte Pipeline besteht aus drei Teilen:
+Die Pipeline besteht aus drei Teilen:
 
-1. **CI** läuft bei jedem Push und Pull Request über GitHub Actions und prüft Backend, Frontend und GraphRAG.
-2. **Image-Publishing** läuft bei Push auf `main` und bei Versionstags wie `v1.2.3`; dabei werden GHCR-Images mit `latest`, SHA und Versionstag gebaut.
-3. **Deployment** ist manuell per GitHub Actions `workflow_dispatch` und verbindet sich per SSH mit dem Zielserver, zieht die GHCR-Images für einen frei wählbaren Tag und startet den Compose-Stack neu.
+1. **CI** läuft bei jedem Push und Pull Request über GitHub Actions und prüft Backend, Frontend und GraphRAG. Für `main` müssen die Statuschecks `backend`, `frontend` und `graphrag` in der GitHub-Branch-Protection verpflichtend sein; Pull Requests und aktuelle Checks müssen vor dem Merge erforderlich sein.
+2. **Image-Publishing** startet nur nach erfolgreicher CI auf `main`. Alle drei GHCR-Images erhalten als Tag das vollständige Commit-SHA (kein `latest` oder separater Versionstag). Damit gehören Quellcode und Images eindeutig zusammen.
+3. **Deployment** wird manuell über GitHub Actions `workflow_dispatch` mit dem vollständigen, bereits veröffentlichten Commit-SHA gestartet. Der Zielserver prüft, dass der Commit zu `main` gehört, checkt genau diesen Stand aus, zieht die drei Images mit demselben SHA und wartet auf die Compose-Healthchecks. Für den GitHub-Environment-Namen `production` können Freigaben eingerichtet werden. Auf dem Zielserver wird Docker Compose mit Unterstützung für `up --wait` benötigt.
+
+Die Branch Protection muss einmalig mit angemeldetem GitHub-Zugriff unter **Settings → Branches → Add branch protection rule** für `main` gesetzt werden: „Require a pull request before merging“, „Require status checks to pass before merging“ (Checks `backend`, `frontend`, `graphrag`) und „Require branches to be up to date before merging“. Die Checks erst auswählen, wenn sie mindestens einmal auf GitHub gelaufen sind.
 
 Für das Deploy-Workflow werden folgende Secrets benötigt:
 
@@ -301,9 +303,10 @@ Für das Deploy-Workflow werden folgende Secrets benötigt:
 - `DEPLOY_SSH_KEY`
 - `DEPLOY_PATH`
 - optional `DEPLOY_SSH_PORT`
-- optional `image_tag` beim Deploy-Workflow, wenn nicht `latest` verwendet werden soll
 
-Die Compose-Datei kann sowohl lokal als auch mit Registry-Images arbeiten. Lokal greifen die Defaults aus [.env.docker.example](.env.docker.example), für Server-Deployments können `BACKEND_IMAGE`, `FRONTEND_IMAGE` und `GRAPHRAG_IMAGE` auf GHCR-Referenzen gesetzt werden.
+Der Deploy-Workflow muss auf `main` gestartet werden. Beim manuellen Start ist `sha` (40 Hex-Zeichen, `0-9` und `a-f`) Pflicht. Das SHA steht im erfolgreichen CI-Lauf auf `main`. Secrets gehören nur in GitHub Actions bzw. in die `.env` auf dem Zielserver, nicht in das Repository.
+
+Die Compose-Datei kann sowohl lokal als auch mit Registry-Images arbeiten. Lokal greifen die Defaults aus [.env.docker.example](.env.docker.example), beim Server-Deployment setzt der Workflow `BACKEND_IMAGE`, `FRONTEND_IMAGE` und `GRAPHRAG_IMAGE` auf denselben Commit-Tag. SHA-Tags sind bei einem erneuten Build weiterhin überschreibbar; für bitgenau reproduzierbare Releases fehlen noch festgeschriebene Python-Abhängigkeiten und Image-Digests. Backups, Migrationen und ein automatischer Rollback sind noch nicht Bestandteil dieses ersten Schritts.
 
 Im Compose-Netzwerk verwendet GraphRAG `bolt://neo4j:7687`; die mitgelieferte `.env.docker.example` ist dafür bereits vorbereitet. Ollama läuft standardmäßig auf dem Host und wird aus den Containern über `host.docker.internal` erreicht. Auf Linux muss Docker den Hostnamen unterstützen; alternativ setzen Sie `OLLAMA_BASE_URL` auf einen von den Containern erreichbaren Ollama-Host.
 

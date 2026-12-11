@@ -3,12 +3,16 @@ import os
 import re
 import threading
 from dataclasses import dataclass, field
+from io import BytesIO
 from statistics import median
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-import fitz
+import pdfplumber
 import torch
 from gliner import GLiNER
+from pdfminer.pdfdocument import PDFPasswordIncorrect
+from pdfminer.pdfexceptions import PDFException
+from pdfplumber.utils.exceptions import PdfminerException
 
 from .errors import InvalidPDFError
 from .schemas import (
@@ -93,44 +97,33 @@ def extract_text_blocks(pdf_bytes: bytes) -> List[TextBlock]:
     if not pdf_bytes:
         raise InvalidPDFError("The uploaded file is empty.")
 
-    try:
-        document = fitz.open(stream=pdf_bytes, filetype="pdf")
-    except (fitz.FileDataError, RuntimeError, ValueError) as exc:
-        raise InvalidPDFError("The uploaded file is not a valid PDF.") from exc
-
     blocks: List[TextBlock] = []
     try:
-        if document.is_encrypted:
-            raise InvalidPDFError("Password-protected PDFs are not supported.")
-        for page_number, page in enumerate(document):
-            for raw_block in page.get_text("dict")["blocks"]:
-                if raw_block.get("type") != 0:
-                    continue
-                x0, y0, x1, y1 = raw_block["bbox"]
-                lines = [
-                    "".join(span.get("text", "") for span in line.get("spans", []))
-                    for line in raw_block.get("lines", [])
-                ]
-                cleaned_text = " ".join(" ".join(lines).split())
-                if cleaned_text:
-                    font_size = max(
-                        (
-                            float(span.get("size", 0.0))
-                            for line in raw_block.get("lines", [])
-                            for span in line.get("spans", [])
-                        ),
-                        default=0.0,
-                    )
+        with pdfplumber.open(BytesIO(pdf_bytes)) as document:
+            if document.doc.encryption is not None:
+                raise InvalidPDFError("Password-protected PDFs are not supported.")
+            for page_number, page in enumerate(document.pages):
+                for line in page.extract_text_lines():
+                    cleaned_text = " ".join(line["text"].split())
+                    if not cleaned_text:
+                        continue
                     blocks.append(
                         TextBlock(
                             page=page_number,
-                            bbox=(x0, y0, x1, y1),
+                            bbox=(line["x0"], line["top"], line["x1"], line["bottom"]),
                             text=cleaned_text,
-                            font_size=font_size,
+                            font_size=max((char["size"] for char in line["chars"]), default=0.0),
                         )
                     )
-    finally:
-        document.close()
+                page.close()
+    except PDFPasswordIncorrect as exc:
+        raise InvalidPDFError("Password-protected PDFs are not supported.") from exc
+    except PdfminerException as exc:
+        if exc.args and isinstance(exc.args[0], PDFPasswordIncorrect):
+            raise InvalidPDFError("Password-protected PDFs are not supported.") from exc
+        raise InvalidPDFError("The uploaded file is not a valid PDF.") from exc
+    except PDFException as exc:
+        raise InvalidPDFError("The uploaded file is not a valid PDF.") from exc
 
     if not blocks:
         raise InvalidPDFError("The PDF contains no extractable text.")

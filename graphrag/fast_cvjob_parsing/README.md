@@ -8,7 +8,7 @@ Der Parser übernimmt keine Speicherung, kein Matching und keine OCR. Diese Aufg
 
 1. Der Aufrufer sendet eine PDF als Multipart-Datei im Feld `file` an einen Parser-Endpunkt.
 2. Der Router prüft den Dateityp und die maximale Uploadgröße, liest die Bytes und schließt den Upload. Leere Dateien werden zurückgewiesen.
-3. PyMuPDF (`fitz`) extrahiert Textblöcke aus den PDF-Seiten. Die Blöcke werden nach Seite und Position sortiert. Verschlüsselte PDFs und PDFs ohne extrahierbaren Text werden abgelehnt.
+3. pdfplumber extrahiert Textzeilen mit Position und Schriftgröße aus den PDF-Seiten. Die Zeilen werden nach Seite und Position sortiert. Verschlüsselte PDFs und PDFs ohne extrahierbaren Text werden abgelehnt.
 4. GLiNER klassifiziert die Textblöcke mit CV- oder Job-spezifischen Labels. Das Modell läuft auf CPU; die Inferenz wird in einen Worker-Thread ausgelagert und durch einen Lock geschützt.
 5. Die Parserlogik fasst Treffer zusammen, normalisiert Werte und validiert die Antwort mit Pydantic-Schemas.
 6. Der Router liefert strukturierte Felder zurück. Beim Job-Endpunkt ist zusätzlich der komplette extrahierte Text enthalten.
@@ -109,8 +109,8 @@ Die Tests für den Router verwenden einen injizierten Fake-Parser; sie laden wed
 Aus dem Verzeichnis `graphrag`:
 
 ```sh
-python -m pip install -r fast_cvjob_parsing/requirements-test.txt
+python -m pip install -r fast_cvjob_parsing/requirements.txt -r fast_cvjob_parsing/requirements-test.txt
 python -m pytest -q fast_cvjob_parsing/tests
 ```
 
-Die Laufzeitabhängigkeiten des Parsers stehen in `requirements.txt`; sie enthalten FastAPI, PyMuPDF, GLiNER und Torch.
+Die Laufzeitabhängigkeiten des Parsers stehen in `requirements.txt`; sie enthalten FastAPI, pdfplumber, GLiNER und Torch.

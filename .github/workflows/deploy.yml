@@ -3,14 +3,10 @@ name: Deploy
 on:
   workflow_dispatch:
     inputs:
-      ref:
-        description: Git ref to deploy
-        required: false
-        default: main
-      image_tag:
-        description: GHCR image tag to deploy
-        required: false
-        default: latest
+      sha:
+        description: Full 40-character commit SHA published by the CI workflow on main
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -18,33 +14,52 @@ permissions:
 
 jobs:
   deploy:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
+      - name: Validate commit SHA
+        env:
+          DEPLOY_SHA: ${{ inputs.sha }}
+        run: |
+          if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Enter a full 40-character hexadecimal commit SHA (0-9, a-f)." >&2
+            exit 1
+          fi
 
       - name: Deploy over SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          DEPLOY_SHA: ${{ inputs.sha }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          GHCR_OWNER: ${{ github.repository_owner }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           port: ${{ secrets.DEPLOY_SSH_PORT || '22' }}
+          envs: DEPLOY_SHA,DEPLOY_PATH,GHCR_OWNER,GHCR_USER,GHCR_TOKEN
           script_stop: true
           script: |
             set -euo pipefail
-            cd "${{ secrets.DEPLOY_PATH }}"
-            git fetch --all --prune
-            git checkout "${{ inputs.ref }}"
-            git pull --ff-only origin "${{ inputs.ref }}"
+            cd "$DEPLOY_PATH"
+            git fetch origin main
+            if ! git merge-base --is-ancestor "$DEPLOY_SHA" FETCH_HEAD; then
+              echo "The commit is not part of main." >&2
+              exit 1
+            fi
+            git checkout --detach "$DEPLOY_SHA"
 
-            export BACKEND_IMAGE="ghcr.io/${{ github.repository_owner }}/hrtool-backend:${{ inputs.image_tag }}"
-            export FRONTEND_IMAGE="ghcr.io/${{ github.repository_owner }}/hrtool-frontend:${{ inputs.image_tag }}"
-            export GRAPHRAG_IMAGE="ghcr.io/${{ github.repository_owner }}/hrtool-graphrag:${{ inputs.image_tag }}"
+            export BACKEND_IMAGE="ghcr.io/$GHCR_OWNER/hrtool-backend:$DEPLOY_SHA"
+            export FRONTEND_IMAGE="ghcr.io/$GHCR_OWNER/hrtool-frontend:$DEPLOY_SHA"
+            export GRAPHRAG_IMAGE="ghcr.io/$GHCR_OWNER/hrtool-graphrag:$DEPLOY_SHA"
 
-            printf '%s' '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
             docker compose pull backend frontend graphrag
-            docker compose up -d --no-build
+            docker compose up -d --no-build --wait --wait-timeout 900

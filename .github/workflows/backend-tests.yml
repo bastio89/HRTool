@@ -2,17 +2,10 @@ name: CI
 
 on:
   push:
-    paths:
-      - backend/**
-      - frontend/**
-      - graphrag/**
-      - .github/workflows/backend-tests.yml
   pull_request:
-    paths:
-      - backend/**
-      - frontend/**
-      - graphrag/**
-      - .github/workflows/backend-tests.yml
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -134,7 +127,7 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: graphrag/requirements-dev.txt
 
@@ -143,3 +136,11 @@ jobs:
 
       - name: Run GraphRAG tests
         run: pytest
+
+  publish:
+    needs: [backend, frontend, graphrag]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/release-images.yml
